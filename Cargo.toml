@@ -1,6 +1,6 @@
 [package]
 name = "touchctl"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Low-latency keyboard/mouse mapping for Android games via scrcpy"
 license = "MIT"

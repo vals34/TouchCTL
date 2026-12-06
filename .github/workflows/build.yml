@@ -9,6 +9,7 @@ on:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -23,12 +24,49 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev pkg-config
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
+      - name: Rename binary
+        shell: bash
+        run: |
+          ext=""
+          if [[ "${{ matrix.asset }}" == *.exe ]]; then
+            ext=".exe"
+          fi
+          mv "target/${{ matrix.target }}/release/touchctl${ext}" \
+             "target/${{ matrix.target }}/release/${{ matrix.asset }}"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: target/${{ matrix.target }}/release/touchctl*
+          path: target/${{ matrix.target }}/release/${{ matrix.asset }}
+          if-no-files-found: error
 
-  # Future: AppImage packaging, .deb creation, and GitHub Release upload
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Prepare release assets
+        run: |
+          mkdir -p release-assets
+          find artifacts -type f -exec cp -v {} release-assets/ \;
+          cd release-assets
+          sha256sum * | tee SHA256SUMS.txt
+          ls -la
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: TouchCTL ${{ github.ref_name }}
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          make_latest: true
