@@ -62,7 +62,7 @@ fn main() -> eframe::Result {
         bit_rate: cli.bit_rate,
         max_fps: cli.max_fps,
         stay_awake: cli.stay_awake,
-        keymap: cli.keymap,
+        keymap: cli.keymap.filter(|path| !ui::keymap_path_blank(path)),
     };
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -107,14 +107,20 @@ impl TouchApp {
         } else {
             String::new()
         };
+        let french = copy.refresh == "Actualiser";
         let keymap_path = config
             .keymap
             .as_ref()
+            .filter(|path| !keymap_path_blank(path))
             .map(|path| path.display().to_string())
             .unwrap_or_default();
         let mut keymap = None;
-        let mut keymap_note = String::new();
-        if let Some(path) = &config.keymap {
+        let mut keymap_note = no_keymap_note(french).to_string();
+        if let Some(path) = config
+            .keymap
+            .as_ref()
+            .filter(|path| !keymap_path_blank(path))
+        {
             match load_keymap_file(path) {
                 Ok(map) => {
                     keymap = Some(map);
@@ -128,7 +134,6 @@ impl TouchApp {
                 }
             }
         }
-        let french = copy.refresh == "Actualiser";
         Ok(Self {
             config,
             copy,
@@ -634,7 +639,19 @@ impl TouchApp {
     }
 
     fn load_keymap(&mut self) {
-        let path = PathBuf::from(self.keymap_path.trim());
+        let raw = self.keymap_path.trim();
+        if raw.is_empty() {
+            self.keymap = None;
+            for mirror in &mut self.mirrors {
+                mirror.set_keymap(None);
+            }
+            if self.status == self.keymap_note {
+                self.status.clear();
+            }
+            self.keymap_note = no_keymap_note(self.french).to_string();
+            return;
+        }
+        let path = PathBuf::from(raw);
         match load_keymap_file(&path) {
             Ok(map) => {
                 for mirror in &mut self.mirrors {
@@ -668,7 +685,23 @@ impl TouchApp {
     }
 }
 
+/// Empty and whitespace-only paths are not files. Callers must not open them.
+pub(crate) fn keymap_path_blank(path: &std::path::Path) -> bool {
+    path.as_os_str().is_empty() || path.to_str().is_some_and(|text| text.trim().is_empty())
+}
+
+fn no_keymap_note(french: bool) -> &'static str {
+    if french {
+        "aucune keymap"
+    } else {
+        "no keymap"
+    }
+}
+
 fn load_keymap_file(path: &std::path::Path) -> Result<KeyMap, String> {
+    if keymap_path_blank(path) {
+        return Err(no_keymap_note(false).to_string());
+    }
     let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
     KeyMap::parse(&text)
 }
@@ -776,7 +809,7 @@ fn copy_for(lang: &str) -> Copy {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_name;
+    use super::{keymap_path_blank, load_keymap_file, no_keymap_note, safe_name};
     use std::path::Path;
 
     #[test]
@@ -784,5 +817,27 @@ mod tests {
         assert_eq!(safe_name(Path::new("/tmp/App-1.apk")), "App-1.apk");
         assert_eq!(safe_name(Path::new("a b/../x?.apk")), "x_.apk");
         assert_eq!(safe_name(Path::new("..")), "drop.bin");
+    }
+
+    #[test]
+    fn blank_keymap_is_not_opened() {
+        assert!(keymap_path_blank(Path::new("")));
+        assert!(keymap_path_blank(Path::new("   ")));
+        assert!(!keymap_path_blank(Path::new("keymap/example.json")));
+        assert_eq!(no_keymap_note(true), "aucune keymap");
+        assert_eq!(no_keymap_note(false), "no keymap");
+        let err = load_keymap_file(Path::new("")).expect_err("blank");
+        assert_eq!(err, "no keymap");
+        assert!(!err.contains("No such file"));
+    }
+
+    #[test]
+    fn missing_keymap_error_keeps_the_path() {
+        let err = load_keymap_file(Path::new("missing-keymap.json")).expect_err("missing");
+        assert!(err.starts_with("missing-keymap.json:"), "{err}");
+        assert!(
+            err.contains("No such file") || err.contains("os error 2"),
+            "{err}"
+        );
     }
 }

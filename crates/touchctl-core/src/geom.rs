@@ -349,4 +349,64 @@ mod tests {
         let mid = window_to_frame(400.0, 300.0, view, frame).unwrap();
         assert_eq!(mid, Point { x: 960, y: 540 });
     }
+
+    #[test]
+    fn letterbox_wide_view_tall_view_and_portrait_frame() {
+        let portrait = Size {
+            width: 1080,
+            height: 2340,
+        };
+        let wide = Size {
+            width: 800,
+            height: 600,
+        };
+        // Taller than the view: full height, bars on the left and right.
+        let in_wide = letterbox(wide, portrait);
+        assert_eq!(
+            in_wide,
+            PxRect {
+                x: 262,
+                y: 0,
+                width: 276,
+                height: 600,
+            }
+        );
+        assert!(window_to_frame(10.0, 300.0, wide, portrait).is_none());
+        assert!(window_to_frame(790.0, 300.0, wide, portrait).is_none());
+        assert_eq!(
+            window_to_frame(400.0, 300.0, wide, portrait),
+            Some(Point { x: 540, y: 1170 })
+        );
+
+        let tall = Size {
+            width: 400,
+            height: 900,
+        };
+        // Portrait frame slightly wider than this tall view: bars above and below.
+        assert_eq!(
+            letterbox(tall, portrait),
+            PxRect {
+                x: 0,
+                y: 17,
+                width: 400,
+                height: 866,
+            }
+        );
+        // Landscape frame in the same tall view: short band, large bars.
+        assert_eq!(
+            letterbox(
+                tall,
+                Size {
+                    width: 1920,
+                    height: 1080,
+                }
+            ),
+            PxRect {
+                x: 0,
+                y: 337,
+                width: 400,
+                height: 225,
+            }
+        );
+    }
 }
