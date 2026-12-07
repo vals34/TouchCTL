@@ -1,8 +1,8 @@
 # TouchCTL
 
-Clone Rust de [QtScrcpy](https://github.com/barry-ran/QtScrcpy) (Apache-2.0). Cette version miroir un appareil : H.264, keymaps, barre d’outils. Le multi-appareils viendra ensuite.
+Clone Rust de [QtScrcpy](https://github.com/barry-ran/QtScrcpy) (Apache-2.0). Plusieurs fenêtres de miroir, keymaps, barre d’outils, contrôle de groupe.
 
-Rust clone of [QtScrcpy](https://github.com/barry-ran/QtScrcpy) (Apache-2.0). This version mirrors one device: H.264, keymaps, toolbar. Multi-device comes later.
+Rust clone of [QtScrcpy](https://github.com/barry-ran/QtScrcpy) (Apache-2.0). Several mirror windows, keymaps, toolbar, group control.
 
 ## Lancer / Run
 
@@ -25,7 +25,9 @@ cargo build --release
 ./target/release/touchctl
 ```
 
-USB : débogage activé, choisir l’appareil, **Démarrer / Start**. Wi-Fi : adresse IP, port 5555, **Activer TCP/IP** sur un appareil USB puis **Connecter**. **Échap** ferme le miroir hors mode jeu. Le clavier n’est lu que lorsque la fenêtre a le focus.
+USB : débogage activé, choisir l’appareil, **Démarrer / Start**. Chaque appareil s’ouvre dans sa fenêtre ; la liste reste ouverte. Wi-Fi : adresse IP, port 5555, **Activer TCP/IP** sur un appareil USB puis **Connecter**. **Échap** ferme la fenêtre du miroir hors mode jeu. Le clavier n’est lu que par la fenêtre qui a le focus. **Grp** sur deux miroirs envoie la saisie du miroir actif aux autres du groupe, en ramenant les touches à la taille de chaque image.
+
+USB: debugging on, pick the device, **Start**. Each device opens in its own window; the list stays open. Wi-Fi: IP address, port 5555, **Enable TCP/IP** on a USB device, then **Connect**. **Esc** closes that mirror window outside game mode. The keyboard is read only by the focused window. **Grp** on two mirrors sends the active mirror’s input to the others in the group, scaled to each frame.
 
 Un keymap QtScrcpy se charge avec `--keymap fichier.json` (ou le champ de la fenêtre). **~** (`Key_QuoteLeft`, ou la `switchKey` du fichier) bascule souris libre et mode jeu. En souris libre, le clic gauche est un toucher, le clic droit Retour, la molette un défilement, le texte saisi est injecté. En mode jeu : click, click twice, click multi, steer wheel, drag, visée (`mouseMoveMap`) et touche Android.
 
@@ -38,15 +40,17 @@ touchctl --max-size 1280 --bit-rate 8000000 --max-fps 60
 touchctl --serial SERIAL --stay-awake
 ```
 
-Avant de démarrer : débit, taille max, images/s, rester éveillé. La fenêtre peut rester devant ou perdre son cadre. La barre à droite du miroir envoie notifications, réglages, rotation, écran, alimentation, volume, applications, menu, accueil, retour, capture PNG, enregistrement et presse-papiers. L’enregistrement est un fichier H.264 brut (`touchctl.h264`), pas un MP4. La capture est un PNG. Un fichier déposé est poussé par l’adb embarqué vers `/sdcard/Download` ; un `.apk` est installé avec `pm install`. Rester éveillé, le débit, la taille et les images/s s’appliquent au prochain démarrage.
+Avant de démarrer : débit, taille max, images/s, rester éveillé. La fenêtre peut rester devant ou perdre son cadre. La barre à droite du miroir envoie notifications, réglages, rotation, écran, alimentation, volume, applications, menu, accueil, retour, capture PNG, enregistrement et presse-papiers. L’enregistrement est un fichier H.264 brut (`touchctl-<série>.h264`), pas un MP4. La capture est un PNG. Un fichier déposé est poussé par l’adb embarqué vers `/sdcard/Download` ; un `.apk` est installé avec `pm install`. Rester éveillé, le débit, la taille et les images/s s’appliquent au prochain démarrage.
 
-Before Start: bitrate, max size, frame rate, stay awake. The window can stay on top or drop its frame. The bar on the right of the mirror sends notifications, settings, rotation, screen power, power, volume, apps, menu, home, back, a PNG screenshot, recording and the clipboard. Recording is a raw H.264 file (`touchctl.h264`), not an MP4. A screenshot is a PNG. A dropped file is pushed with the embedded adb to `/sdcard/Download`; an `.apk` is installed with `pm install`. Stay awake, bitrate, size and frame rate apply on the next start.
+Before Start: bitrate, max size, frame rate, stay awake. The window can stay on top or drop its frame. The bar on the right of the mirror sends notifications, settings, rotation, screen power, power, volume, apps, menu, home, back, a PNG screenshot, recording and the clipboard. Recording is a raw H.264 file (`touchctl-<serial>.h264`), not an MP4. A screenshot is a PNG. A dropped file is pushed with the embedded adb to `/sdcard/Download`; an `.apk` is installed with `pm install`. Stay awake, bitrate, size and frame rate apply on the next start.
 
 Linux : session X11 (Cinnamon / XWayland). Le binaire Linux de la CI est construit sur Ubuntu 24.04 (glibc 2.39).
 
 ## Ce que cette version ne fait pas / Not in this version
 
-Groupe d’appareils, plusieurs fenêtres. Pas d’audio, pas de caméra, pas d’UHID.
+Pas d’audio, pas de caméra, pas d’UHID.
+
+No audio, no camera, no UHID.
 
 ## Crédits / Credits
 

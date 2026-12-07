@@ -1,9 +1,10 @@
 //! Vertical tool strip, same order as QtScrcpy's ToolForm
-//! (notification, settings, rotate, screen, power, volume, apps, menu, home, back,
-//! screenshot, clipboard). Group control is a later milestone. Camera buttons are not.
+//! (group, notification, settings, rotate, screen, power, volume, apps, menu, home, back,
+//! screenshot, clipboard). Camera buttons are not.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
+    Group,
     Notify,
     Settings,
     Collapse,
@@ -30,6 +31,12 @@ pub struct ToolButton {
 }
 
 pub const TOOLS: &[ToolButton] = &[
+    ToolButton {
+        tool: Tool::Group,
+        label: "Grp",
+        tip_fr: "Contrôle de groupe",
+        tip_en: "Group control",
+    },
     ToolButton {
         tool: Tool::Notify,
         label: "Ntf",

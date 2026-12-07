@@ -2,6 +2,7 @@
 
 mod bar;
 mod host_keys;
+mod mirror;
 mod shot;
 mod ui;
 mod video_gl;
