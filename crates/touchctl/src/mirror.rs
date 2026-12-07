@@ -153,7 +153,9 @@ impl Mirror {
     pub fn poll(&mut self, ctx: &egui::Context) {
         for event in self.session.poll() {
             match event {
-                SessionEvent::Log(line) => self.status = line,
+                // Server chatter stays off the video. Capture, recording, input
+                // errors and `Failed` are the only lines that fill `status`.
+                SessionEvent::Log(line) => eprintln!("{line}"),
                 SessionEvent::Connected { device_name } => {
                     self.connected = true;
                     self.title = format!("TouchCTL — {device_name}");
@@ -232,18 +234,31 @@ impl Mirror {
             };
         }
         let mut fans = Vec::new();
-        ui.horizontal(|ui| {
+        // `ui.horizontal` starts the row at `interact_size.y` (~20 px). A portrait
+        // frame letterboxed into that strip is a ~20×45 thumbnail at the top.
+        // A side panel keeps the toolbar at ~56 px and gives the video the rest.
+        let bar = egui::Panel::left(("touchctl-bar", self.serial.as_str()))
+            .exact_size(56.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE);
+        bar.show(ui, |ui| {
             self.paint_bar(ui, text.french, &mut fans);
-            let rect = ui.available_rect_before_wrap();
-            ui.allocate_rect(rect, egui::Sense::hover());
-            self.paint_video(ui, rect);
-            self.feed_input(ui, rect, &mut fans);
-            self.flush_input(ui.ctx(), &mut fans);
-            self.paint_mode(ui, rect, text);
         });
+        let video = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                ui.allocate_rect(rect, egui::Sense::hover());
+                self.paint_video(ui, rect);
+                self.feed_input(ui, rect, &mut fans);
+                self.flush_input(ui.ctx(), &mut fans);
+                self.paint_mode(ui, rect, text);
+                rect
+            });
         if !self.connected {
             ui.painter().text(
-                ui.max_rect().center(),
+                video.inner.center(),
                 egui::Align2::CENTER_CENTER,
                 text.connecting,
                 egui::FontId::proportional(16.0),
@@ -292,6 +307,7 @@ impl Mirror {
                 if slot.is_none() {
                     *slot = Some(VideoRenderer::new(painter.gl()));
                 }
+                // Physical pixels of this callback. Clicks stay in egui points.
                 let viewport = info.viewport_in_pixels();
                 if let Some(renderer) = slot.as_mut() {
                     renderer.paint(
@@ -439,6 +455,8 @@ impl Mirror {
 
     fn feed_input(&mut self, ui: &egui::Ui, rect: egui::Rect, fans: &mut Vec<Fan>) {
         let now = Instant::now();
+        // Points, the same space as pointer positions (HiDPI-safe). The GL
+        // viewport above is `viewport_in_pixels`, not this size.
         let view = Size {
             width: rect.width().round().max(0.0) as u32,
             height: rect.height().round().max(0.0) as u32,
