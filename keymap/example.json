@@ -1,0 +1,72 @@
+{
+  "switchKey": "Key_QuoteLeft",
+  "mouseMoveMap": {
+    "startPos": { "x": 0.65, "y": 0.45 },
+    "speedRatioX": 3.25,
+    "speedRatioY": 1.25,
+    "smallEyes": {
+      "type": "KMT_CLICK",
+      "key": "Key_Alt",
+      "pos": { "x": 0.8, "y": 0.3 },
+      "switchMap": false
+    }
+  },
+  "keyMapNodes": [
+    {
+      "comment": "Move",
+      "type": "KMT_STEER_WHEEL",
+      "centerPos": { "x": 0.16, "y": 0.72 },
+      "leftOffset": 0.12,
+      "rightOffset": 0.12,
+      "upOffset": 0.12,
+      "downOffset": 0.12,
+      "leftKey": "Key_A",
+      "rightKey": "Key_D",
+      "upKey": "Key_W",
+      "downKey": "Key_S"
+    },
+    {
+      "comment": "Fire",
+      "type": "KMT_CLICK",
+      "key": "LeftButton",
+      "pos": { "x": 0.85, "y": 0.72 },
+      "switchMap": false
+    },
+    {
+      "comment": "Jump",
+      "type": "KMT_CLICK",
+      "key": "Key_Space",
+      "pos": { "x": 0.9, "y": 0.55 },
+      "switchMap": false
+    },
+    {
+      "comment": "Crouch twice",
+      "type": "KMT_CLICK_TWICE",
+      "key": "Key_C",
+      "pos": { "x": 0.78, "y": 0.82 }
+    },
+    {
+      "comment": "Two taps",
+      "type": "KMT_CLICK_MULTI",
+      "key": "Key_Q",
+      "clickNodes": [
+        { "delay": 0, "pos": { "x": 0.7, "y": 0.4 } },
+        { "delay": 80, "pos": { "x": 0.62, "y": 0.4 } }
+      ]
+    },
+    {
+      "comment": "Swipe up",
+      "type": "KMT_DRAG",
+      "key": "Key_Up",
+      "startPos": { "x": 0.5, "y": 0.75 },
+      "endPos": { "x": 0.5, "y": 0.25 },
+      "dragSpeed": 0.8
+    },
+    {
+      "comment": "Android Home",
+      "type": "KMT_ANDROID_KEY",
+      "key": "Key_H",
+      "androidKey": 3
+    }
+  ]
+}

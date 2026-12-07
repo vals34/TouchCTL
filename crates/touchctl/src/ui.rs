@@ -1,15 +1,21 @@
 //! Device list and video surface. Input is the window's own events only.
 
+use crate::host_keys::{egui_button, egui_key, produces_text};
 use crate::video_gl::VideoRenderer;
 use eframe::egui;
 use eframe::egui_glow;
 use glow::HasContext;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use touchctl_core::adb::SCRCPY_SERVER;
-use touchctl_core::geom::WindowFocus;
+use touchctl_core::control::{encode_keycode, encode_scroll, encode_text, encode_touch};
+use touchctl_core::geom::{window_to_frame, Size, WindowFocus};
 use touchctl_core::server::SCRCPY_SERVER_VERSION;
-use touchctl_core::{Adb, Device, DeviceState, LaunchRequest, Session, SessionEvent, Transport};
+use touchctl_core::{
+    Adb, Device, DeviceState, DueAction, HostKey, InputEngine, KeyMap, LaunchRequest, Session,
+    SessionEvent, Transport,
+};
 
 pub struct RunConfig {
     pub serial: Option<String>,
@@ -17,6 +23,7 @@ pub struct RunConfig {
     pub bit_rate: u32,
     pub max_fps: u32,
     pub stay_awake: bool,
+    pub keymap: Option<PathBuf>,
 }
 
 enum Phase {
@@ -45,6 +52,10 @@ struct Copy {
     esc: &'static str,
     empty: &'static str,
     busy: &'static str,
+    keymap: &'static str,
+    load: &'static str,
+    free_mouse: &'static str,
+    game_mode: &'static str,
 }
 
 pub struct TouchApp {
@@ -65,6 +76,11 @@ pub struct TouchApp {
     autostart: bool,
     did_refresh: bool,
     resized: bool,
+    engine: InputEngine,
+    keymap_path: String,
+    keymap_note: String,
+    cursor: Option<egui::Pos2>,
+    grabbed: bool,
 }
 
 impl TouchApp {
@@ -87,13 +103,34 @@ impl TouchApp {
                 .unwrap_or_else(|_| std::env::var("LANG").unwrap_or_default())
         }));
         let adb = Adb::find().ok();
-        let status = if adb.is_none() {
+        let mut status = if adb.is_none() {
             copy.no_adb.to_string()
         } else if let Some(err) = renderer.lock().expect("gl").error() {
             err.to_string()
         } else {
             String::new()
         };
+        let keymap_path = config
+            .keymap
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let mut engine = InputEngine::new(None);
+        let mut keymap_note = String::new();
+        if let Some(path) = &config.keymap {
+            match load_keymap_file(path) {
+                Ok(map) => {
+                    engine.set_keymap(Some(map), Instant::now());
+                    keymap_note = path.display().to_string();
+                }
+                Err(err) => {
+                    keymap_note = err.clone();
+                    if status.is_empty() {
+                        status = err;
+                    }
+                }
+            }
+        }
         Ok(Self {
             config,
             copy,
@@ -112,6 +149,11 @@ impl TouchApp {
             autostart: true,
             did_refresh: false,
             resized: false,
+            engine,
+            keymap_path,
+            keymap_note,
+            cursor: None,
+            grabbed: false,
         })
     }
 
@@ -176,6 +218,8 @@ impl TouchApp {
         if let Some(mut session) = self.session.take() {
             session.shutdown();
         }
+        self.engine.set_focus(false, Instant::now());
+        self.grabbed = false;
         self.phase = Phase::Picker;
     }
 
@@ -227,6 +271,8 @@ impl TouchApp {
                     self.status.clear();
                 }
                 SessionEvent::FrameSize { width, height } => {
+                    self.engine
+                        .set_frame(Size { width, height }, Instant::now());
                     if !self.resized && width > 0 && height > 0 {
                         self.resized = true;
                         let (w, h) = fit_window(width, height);
@@ -308,12 +354,23 @@ impl eframe::App for TouchApp {
         // winit delivers keys only to the focused window. WindowFocus records that contract.
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         let keyboard = WindowFocus { focused }.accepts_keyboard();
-        if keyboard && ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.session.is_some() {
+        self.engine.set_focus(keyboard, Instant::now());
+        self.sync_cursor(ui.ctx());
+        if keyboard
+            && !self.engine.game_mode()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && self.session.is_some()
+        {
             self.stop();
+            self.sync_cursor(ui.ctx());
         }
         let mirroring = matches!(self.phase, Phase::Mirroring);
         if mirroring {
+            let rect = ui.max_rect();
             self.paint_video(ui);
+            self.feed_input(ui, rect);
+            self.flush_input(ui.ctx());
+            self.paint_mode(ui, rect);
             return;
         }
         egui::CentralPanel::default().show(ui, |ui| {
@@ -362,6 +419,17 @@ impl eframe::App for TouchApp {
                         self.start_serial(&ctx, serial);
                     }
                 });
+            ui.separator();
+            ui.label(self.copy.keymap);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.keymap_path).desired_width(320.0));
+                if ui.button(self.copy.load).clicked() {
+                    self.load_keymap();
+                }
+            });
+            if !self.keymap_note.is_empty() {
+                ui.weak(&self.keymap_note);
+            }
             ui.separator();
             ui.label(self.copy.wifi);
             ui.horizontal(|ui| {
@@ -455,6 +523,143 @@ impl TouchApp {
         ui.painter().add(callback);
     }
 
+    fn feed_input(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let now = Instant::now();
+        let view = Size {
+            width: rect.width().round().max(0.0) as u32,
+            height: rect.height().round().max(0.0) as u32,
+        };
+        self.engine.set_show(view);
+        let frame = self.engine.frame_size();
+        let events: Vec<egui::Event> = ui.input(|input| input.events.clone());
+        for event in events {
+            match event {
+                egui::Event::Text(text) => {
+                    if self.engine.is_switch(HostKey::QuoteLeft) && (text == "`" || text == "~") {
+                        continue;
+                    }
+                    self.engine.text(&text, now);
+                }
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    if repeat {
+                        continue;
+                    }
+                    let host = egui_key(key);
+                    let switch = host.is_some_and(|key| self.engine.is_switch(key));
+                    if !self.engine.game_mode()
+                        && produces_text(key)
+                        && !modifiers.command
+                        && !modifiers.alt
+                        && !switch
+                    {
+                        continue;
+                    }
+                    if let Some(host) = host {
+                        self.engine.key(host, pressed, now);
+                    }
+                }
+                egui::Event::PointerMoved(pos) => self.cursor = Some(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    self.cursor = Some(pos);
+                    if let Some(mouse) = egui_button(button) {
+                        let at = map_pointer(pos, rect, view, frame);
+                        self.engine.mouse_button(mouse, pressed, at, now);
+                    }
+                }
+                egui::Event::MouseMoved(delta) => {
+                    self.engine.mouse_delta(delta.x, delta.y, now);
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let scale = match unit {
+                        egui::MouseWheelUnit::Line => 1.0,
+                        egui::MouseWheelUnit::Point => 1.0 / 40.0,
+                        egui::MouseWheelUnit::Page => 4.0,
+                    };
+                    let pos = self.cursor.unwrap_or(rect.center());
+                    if let Some(at) = map_pointer(pos, rect, view, frame) {
+                        self.engine
+                            .mouse_wheel(at, delta.x * scale, delta.y * scale, now);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn flush_input(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let actions = self.engine.poll(now);
+        if let Some(session) = &self.session {
+            for action in actions {
+                let bytes = encode_action(&action);
+                if let Err(err) = session.send_control(&bytes) {
+                    push_log(&mut self.logs, format!("input: {err:#}"));
+                }
+            }
+        }
+        self.sync_cursor(ctx);
+        if let Some(when) = self.engine.next_wake() {
+            ctx.request_repaint_after(when.saturating_duration_since(now));
+        }
+    }
+
+    fn sync_cursor(&mut self, ctx: &egui::Context) {
+        let want = self.engine.cursor_grabbed() && matches!(self.phase, Phase::Mirroring);
+        if want == self.grabbed {
+            return;
+        }
+        self.grabbed = want;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want {
+            egui::CursorGrab::Locked
+        } else {
+            egui::CursorGrab::None
+        }));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want));
+    }
+
+    fn paint_mode(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let label = if self.engine.game_mode() {
+            self.copy.game_mode
+        } else if self.engine.keymap_loaded() {
+            self.copy.free_mouse
+        } else {
+            return;
+        };
+        ui.painter().text(
+            rect.left_top() + egui::vec2(8.0, 6.0),
+            egui::Align2::LEFT_TOP,
+            label,
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+        );
+    }
+
+    fn load_keymap(&mut self) {
+        let path = PathBuf::from(self.keymap_path.trim());
+        match load_keymap_file(&path) {
+            Ok(map) => {
+                self.engine.set_keymap(Some(map), Instant::now());
+                self.keymap_note = path.display().to_string();
+                self.status.clear();
+            }
+            Err(err) => {
+                self.keymap_note = err.clone();
+                self.status = err;
+            }
+        }
+    }
+
     fn disconnect_selected(&mut self) {
         let Some(adb) = self.adb.clone() else { return };
         let Some(serial) = self
@@ -470,6 +675,56 @@ impl TouchApp {
             Err(err) => Bg::Note(Err(format!("{err:#}"))),
         });
     }
+}
+
+fn load_keymap_file(path: &std::path::Path) -> Result<KeyMap, String> {
+    let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    KeyMap::parse(&text)
+}
+
+fn map_pointer(
+    pos: egui::Pos2,
+    rect: egui::Rect,
+    view: Size,
+    frame: Size,
+) -> Option<touchctl_core::geom::Point> {
+    window_to_frame(pos.x - rect.min.x, pos.y - rect.min.y, view, frame)
+}
+
+fn encode_action(action: &DueAction) -> Vec<u8> {
+    match action {
+        DueAction::Touch {
+            phase,
+            pointer_id,
+            at,
+            screen,
+        } => encode_touch(
+            *phase,
+            *pointer_id,
+            at.x,
+            at.y,
+            u16_dim(screen.width),
+            u16_dim(screen.height),
+            1.0,
+            0,
+            0,
+        ),
+        DueAction::Key { down, keycode } => encode_keycode(u8::from(!down), *keycode, 0, 0),
+        DueAction::Text(text) => encode_text(text),
+        DueAction::Scroll { at, h, v, screen } => encode_scroll(
+            at.x,
+            at.y,
+            u16_dim(screen.width),
+            u16_dim(screen.height),
+            *h,
+            *v,
+            0,
+        ),
+    }
+}
+
+fn u16_dim(value: u32) -> u16 {
+    value.min(u16::MAX as u32) as u16
 }
 
 fn device_label(device: &Device) -> String {
@@ -520,9 +775,13 @@ fn copy_for(lang: &str) -> Copy {
             no_adb: "Le serveur adb embarqué n’a pas pu démarrer.",
             hint: "Choisis un appareil, puis Démarre. adb et scrcpy-server 5.0.1 sont dans ce binaire.",
             connecting: "Connexion…",
-            esc: "Échap ferme le miroir. Le clavier n’est pris que dans cette fenêtre.",
+            esc: "Échap ferme le miroir hors mode jeu. ~ bascule la souris libre. Le clavier n’est pris que dans cette fenêtre.",
             empty: "Aucun appareil.",
             busy: "Patiente…",
+            keymap: "Keymap QtScrcpy (JSON)",
+            load: "Charger",
+            free_mouse: "Souris libre  ·  ~ mode jeu",
+            game_mode: "Mode jeu  ·  ~ souris libre",
         }
     } else {
         Copy {
@@ -537,9 +796,13 @@ fn copy_for(lang: &str) -> Copy {
             no_adb: "The embedded adb server could not be started.",
             hint: "Pick a device, then Start. adb and scrcpy-server 5.0.1 are inside this binary.",
             connecting: "Connecting…",
-            esc: "Esc closes the mirror. Keys are taken only while this window is focused.",
+            esc: "Esc closes the mirror outside game mode. ~ toggles the free mouse. Keys are taken only while this window is focused.",
             empty: "No devices.",
             busy: "Please wait…",
+            keymap: "QtScrcpy keymap (JSON)",
+            load: "Load",
+            free_mouse: "Free mouse  ·  ~ game mode",
+            game_mode: "Game mode  ·  ~ free mouse",
         }
     }
 }

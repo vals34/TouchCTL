@@ -1,11 +1,13 @@
 //! TouchCTL window. adb and scrcpy-server 5.0.1 are embedded in touchctl-core.
 
+mod host_keys;
 mod ui;
 mod video_gl;
 
 use clap::Parser;
 use eframe::egui;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use ui::RunConfig;
 
 #[derive(Parser, Debug)]
@@ -32,6 +34,9 @@ struct Cli {
     /// Ask the server to keep the device awake
     #[arg(long)]
     stay_awake: bool,
+    /// QtScrcpy keymap JSON. `~` switches free mouse and game mode.
+    #[arg(long)]
+    keymap: Option<PathBuf>,
 }
 
 fn main() -> eframe::Result {
@@ -54,6 +59,7 @@ fn main() -> eframe::Result {
         bit_rate: cli.bit_rate,
         max_fps: cli.max_fps,
         stay_awake: cli.stay_awake,
+        keymap: cli.keymap,
     };
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
