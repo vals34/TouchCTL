@@ -1,6 +1,8 @@
 //! Device list and video surface. Input is the window's own events only.
 
+use crate::bar::{Tool, TOOLS};
 use crate::host_keys::{egui_button, egui_key, produces_text};
+use crate::shot::write_png;
 use crate::video_gl::VideoRenderer;
 use eframe::egui;
 use eframe::egui_glow;
@@ -9,12 +11,20 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use touchctl_core::adb::SCRCPY_SERVER;
-use touchctl_core::control::{encode_keycode, encode_scroll, encode_text, encode_touch};
+use touchctl_core::binding::{
+    AKEYCODE_APP_SWITCH, AKEYCODE_BACK, AKEYCODE_HOME, AKEYCODE_MENU, AKEYCODE_POWER,
+    AKEYCODE_VOLUME_DOWN, AKEYCODE_VOLUME_UP,
+};
+use touchctl_core::control::{
+    encode_collapse_panels, encode_expand_notification_panel, encode_expand_settings_panel,
+    encode_get_clipboard, encode_keycode, encode_rotate_device, encode_scroll,
+    encode_set_clipboard, encode_set_display_power, encode_text, encode_touch,
+};
 use touchctl_core::geom::{window_to_frame, Size, WindowFocus};
 use touchctl_core::server::SCRCPY_SERVER_VERSION;
 use touchctl_core::{
     Adb, Device, DeviceState, DueAction, HostKey, InputEngine, KeyMap, LaunchRequest, Session,
-    SessionEvent, Transport,
+    SessionEvent, Transport, VideoFrame,
 };
 
 pub struct RunConfig {
@@ -56,6 +66,14 @@ struct Copy {
     load: &'static str,
     free_mouse: &'static str,
     game_mode: &'static str,
+    bit_rate: &'static str,
+    max_size: &'static str,
+    fps: &'static str,
+    stay: &'static str,
+    top: &'static str,
+    bare: &'static str,
+    record: &'static str,
+    drop_hint: &'static str,
 }
 
 pub struct TouchApp {
@@ -81,6 +99,18 @@ pub struct TouchApp {
     keymap_note: String,
     cursor: Option<egui::Pos2>,
     grabbed: bool,
+    french: bool,
+    always_on_top: bool,
+    frameless: bool,
+    chrome: (bool, bool),
+    record_path: String,
+    recording: bool,
+    display_on: bool,
+    clip_seq: u64,
+    shot_n: u32,
+    active_serial: Option<String>,
+    retained: Option<Arc<VideoFrame>>,
+    want_shot: bool,
 }
 
 impl TouchApp {
@@ -131,6 +161,7 @@ impl TouchApp {
                 }
             }
         }
+        let french = copy.refresh == "Actualiser";
         Ok(Self {
             config,
             copy,
@@ -154,6 +185,18 @@ impl TouchApp {
             keymap_note,
             cursor: None,
             grabbed: false,
+            french,
+            always_on_top: false,
+            frameless: false,
+            chrome: (false, false),
+            record_path: "touchctl.h264".into(),
+            recording: false,
+            display_on: true,
+            clip_seq: 1,
+            shot_n: 0,
+            active_serial: None,
+            retained: None,
+            want_shot: false,
         })
     }
 
@@ -191,6 +234,7 @@ impl TouchApp {
             self.status = self.copy.no_adb.into();
             return;
         };
+        self.active_serial = Some(serial.clone());
         let wake_ctx = ctx.clone();
         let request = LaunchRequest {
             serial,
@@ -204,17 +248,37 @@ impl TouchApp {
         };
         match Session::spawn(adb, request) {
             Ok(session) => {
+                let mut note = self.copy.connecting.to_string();
+                if self.recording {
+                    match self.record_target() {
+                        Ok(path) => {
+                            if let Err(err) = session.set_recording(Some(&path)) {
+                                self.recording = false;
+                                note = format!("{err:#}");
+                            }
+                        }
+                        Err(err) => {
+                            self.recording = false;
+                            note = err;
+                        }
+                    }
+                }
                 self.logs.clear();
                 self.resized = false;
+                self.retained = None;
                 self.phase = Phase::Connecting;
                 self.session = Some(session);
-                self.status = self.copy.connecting.into();
+                self.status = note;
             }
             Err(err) => self.status = format!("{err:#}"),
         }
     }
 
     fn stop(&mut self) {
+        if let Some(session) = &self.session {
+            let _ = session.set_recording(None);
+        }
+        self.recording = false;
         if let Some(mut session) = self.session.take() {
             session.shutdown();
         }
@@ -280,6 +344,7 @@ impl TouchApp {
                     }
                 }
                 SessionEvent::Clipboard(text) => {
+                    ctx.copy_text(text.clone());
                     push_log(&mut self.logs, format!("clipboard ({} bytes)", text.len()));
                 }
                 SessionEvent::Failed(msg) => stop = Some(msg),
@@ -364,13 +429,19 @@ impl eframe::App for TouchApp {
             self.stop();
             self.sync_cursor(ui.ctx());
         }
+        self.take_drops(ui);
+        self.apply_chrome(ui.ctx());
         let mirroring = matches!(self.phase, Phase::Mirroring);
         if mirroring {
-            let rect = ui.max_rect();
-            self.paint_video(ui);
-            self.feed_input(ui, rect);
-            self.flush_input(ui.ctx());
-            self.paint_mode(ui, rect);
+            ui.horizontal(|ui| {
+                self.paint_bar(ui);
+                let rect = ui.available_rect_before_wrap();
+                ui.allocate_rect(rect, egui::Sense::hover());
+                self.paint_video(ui, rect);
+                self.feed_input(ui, rect);
+                self.flush_input(ui.ctx());
+                self.paint_mode(ui, rect);
+            });
             return;
         }
         egui::CentralPanel::default().show(ui, |ui| {
@@ -419,6 +490,27 @@ impl eframe::App for TouchApp {
                         self.start_serial(&ctx, serial);
                     }
                 });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(self.copy.bit_rate);
+                ui.add(
+                    egui::DragValue::new(&mut self.config.bit_rate)
+                        .speed(100_000.0)
+                        .range(100_000..=50_000_000),
+                );
+                ui.label(self.copy.max_size);
+                ui.add(egui::DragValue::new(&mut self.config.max_size).range(0..=4096));
+                ui.label(self.copy.fps);
+                ui.add(egui::DragValue::new(&mut self.config.max_fps).range(0..=240));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.config.stay_awake, self.copy.stay);
+                ui.checkbox(&mut self.always_on_top, self.copy.top);
+                ui.checkbox(&mut self.frameless, self.copy.bare);
+                ui.checkbox(&mut self.recording, self.copy.record);
+                ui.add(egui::TextEdit::singleline(&mut self.record_path).desired_width(180.0));
+            });
+            ui.weak(self.copy.drop_hint);
             ui.separator();
             ui.label(self.copy.keymap);
             ui.horizontal(|ui| {
@@ -500,13 +592,27 @@ impl eframe::App for TouchApp {
 }
 
 impl TouchApp {
-    fn paint_video(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
+    fn paint_video(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
         let frame = self
             .session
             .as_ref()
-            .and_then(|session| session.take_frame());
+            .and_then(|session| session.take_frame())
+            .map(Arc::new);
+        if let Some(frame) = frame.as_ref() {
+            self.retained = Some(Arc::clone(frame));
+        }
+        if self.want_shot {
+            self.want_shot = false;
+            if let Some(frame) = &self.retained {
+                self.shot_n = self.shot_n.saturating_add(1);
+                let path = std::path::PathBuf::from(format!("touchctl-{}.png", self.shot_n));
+                match write_png(&path, frame) {
+                    Ok(()) => self.status = path.display().to_string(),
+                    Err(err) => self.status = err,
+                }
+            }
+        }
         let renderer = Arc::clone(&self.renderer);
         let callback = egui::PaintCallback {
             rect,
@@ -516,7 +622,7 @@ impl TouchApp {
                     painter.gl(),
                     viewport.width_px,
                     viewport.height_px,
-                    frame.as_ref(),
+                    frame.as_deref(),
                 );
             })),
         };
@@ -572,6 +678,9 @@ impl TouchApp {
                     ..
                 } => {
                     self.cursor = Some(pos);
+                    if !rect.contains(pos) {
+                        continue;
+                    }
                     if let Some(mouse) = egui_button(button) {
                         let at = map_pointer(pos, rect, view, frame);
                         self.engine.mouse_button(mouse, pressed, at, now);
@@ -580,6 +689,17 @@ impl TouchApp {
                 egui::Event::MouseMoved(delta) => {
                     self.engine.mouse_delta(delta.x, delta.y, now);
                 }
+                egui::Event::Copy => {
+                    if !self.engine.game_mode() {
+                        self.send_raw(&encode_get_clipboard(1));
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    if !self.engine.game_mode() && !text.is_empty() {
+                        self.clip_seq = self.clip_seq.saturating_add(1);
+                        self.send_raw(&encode_set_clipboard(self.clip_seq, true, &text));
+                    }
+                }
                 egui::Event::MouseWheel { unit, delta, .. } => {
                     let scale = match unit {
                         egui::MouseWheelUnit::Line => 1.0,
@@ -587,6 +707,9 @@ impl TouchApp {
                         egui::MouseWheelUnit::Page => 4.0,
                     };
                     let pos = self.cursor.unwrap_or(rect.center());
+                    if !rect.contains(pos) {
+                        continue;
+                    }
                     if let Some(at) = map_pointer(pos, rect, view, frame) {
                         self.engine
                             .mouse_wheel(at, delta.x * scale, delta.y * scale, now);
@@ -630,19 +753,219 @@ impl TouchApp {
 
     fn paint_mode(&self, ui: &egui::Ui, rect: egui::Rect) {
         let label = if self.engine.game_mode() {
-            self.copy.game_mode
+            Some(self.copy.game_mode)
         } else if self.engine.keymap_loaded() {
-            self.copy.free_mouse
+            Some(self.copy.free_mouse)
         } else {
+            None
+        };
+        if let Some(label) = label {
+            ui.painter().text(
+                rect.left_top() + egui::vec2(8.0, 6.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+            );
+        }
+        if !self.status.is_empty() {
+            ui.painter().text(
+                rect.left_bottom() + egui::vec2(8.0, -8.0),
+                egui::Align2::LEFT_BOTTOM,
+                &self.status,
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+            );
+        }
+    }
+
+    fn paint_bar(&mut self, ui: &mut egui::Ui) {
+        let french = self.french;
+        let recording = self.recording;
+        let display_on = self.display_on;
+        let mut clicked = None;
+        ui.vertical(|ui| {
+            ui.set_min_width(56.0);
+            ui.set_max_width(56.0);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for button in TOOLS {
+                    let tip = if french { button.tip_fr } else { button.tip_en };
+                    let on = match button.tool {
+                        Tool::Record => recording,
+                        Tool::ScreenOn => display_on,
+                        Tool::ScreenOff => !display_on,
+                        _ => false,
+                    };
+                    let response = ui
+                        .add_sized([52.0, 28.0], egui::Button::new(button.label).selected(on))
+                        .on_hover_text(tip);
+                    if response.clicked() {
+                        clicked = Some(button.tool);
+                    }
+                }
+            });
+        });
+        if let Some(tool) = clicked {
+            self.tool(tool);
+        }
+    }
+
+    fn tool(&mut self, tool: Tool) {
+        let now = Instant::now();
+        match tool {
+            Tool::Notify => self.send_raw(&encode_expand_notification_panel()),
+            Tool::Settings => self.send_raw(&encode_expand_settings_panel()),
+            Tool::Collapse => self.send_raw(&encode_collapse_panels()),
+            Tool::Rotate => self.send_raw(&encode_rotate_device()),
+            Tool::ScreenOn => {
+                self.display_on = true;
+                self.send_raw(&encode_set_display_power(true));
+            }
+            Tool::ScreenOff => {
+                self.display_on = false;
+                self.send_raw(&encode_set_display_power(false));
+            }
+            Tool::Power => self.engine.tap_key(AKEYCODE_POWER, now),
+            Tool::VolUp => self.engine.tap_key(AKEYCODE_VOLUME_UP, now),
+            Tool::VolDown => self.engine.tap_key(AKEYCODE_VOLUME_DOWN, now),
+            Tool::Apps => self.engine.tap_key(AKEYCODE_APP_SWITCH, now),
+            Tool::Menu => self.engine.tap_key(AKEYCODE_MENU, now),
+            Tool::Home => self.engine.tap_key(AKEYCODE_HOME, now),
+            Tool::Back => self.engine.tap_key(AKEYCODE_BACK, now),
+            Tool::Shot => self.want_shot = true,
+            Tool::Record => self.toggle_record(),
+            Tool::Clip => self.send_raw(&encode_get_clipboard(1)),
+        }
+    }
+
+    fn record_target(&self) -> Result<PathBuf, String> {
+        let path = self.record_path.trim();
+        if path.is_empty() {
+            Err(if self.french {
+                "Chemin d’enregistrement vide.".into()
+            } else {
+                "Recording path is empty.".into()
+            })
+        } else {
+            Ok(PathBuf::from(path))
+        }
+    }
+
+    fn toggle_record(&mut self) {
+        let next = !self.recording;
+        let path = if next {
+            match self.record_target() {
+                Ok(path) => path,
+                Err(err) => {
+                    self.recording = false;
+                    self.status = err;
+                    return;
+                }
+            }
+        } else {
+            PathBuf::new()
+        };
+        if let Some(session) = &self.session {
+            let target = if next { Some(path.as_path()) } else { None };
+            if let Err(err) = session.set_recording(target) {
+                self.recording = false;
+                self.status = format!("{err:#}");
+                return;
+            }
+        }
+        self.recording = next;
+        if next {
+            self.status = path.display().to_string();
+        }
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) {
+        if let Some(session) = &self.session {
+            if let Err(err) = session.send_control(bytes) {
+                self.status = format!("{err:#}");
+            }
+        }
+    }
+
+    fn apply_chrome(&mut self, ctx: &egui::Context) {
+        let next = (self.always_on_top, self.frameless);
+        if next == self.chrome {
+            return;
+        }
+        self.chrome = next;
+        let level = if self.always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.frameless));
+    }
+
+    fn take_drops(&mut self, ui: &egui::Ui) {
+        let files = ui.input(|input| input.raw.dropped_files.clone());
+        if files.is_empty() {
+            return;
+        }
+        let Some(serial) = self.drop_serial() else {
+            self.status = if self.french {
+                "Choisis un appareil prêt avant de déposer un fichier.".into()
+            } else {
+                "Select a ready device before dropping a file.".into()
+            };
             return;
         };
-        ui.painter().text(
-            rect.left_top() + egui::vec2(8.0, 6.0),
-            egui::Align2::LEFT_TOP,
-            label,
-            egui::FontId::proportional(13.0),
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-        );
+        let Some(adb) = self.adb.clone() else {
+            self.status = self.copy.no_adb.into();
+            return;
+        };
+        if self.bg.is_some() {
+            self.status = self.copy.busy.into();
+            return;
+        }
+        let french = self.french;
+        self.spawn_bg(move || {
+            let mut notes = Vec::new();
+            for file in files {
+                let name = safe_name(file.path());
+                let bytes = match file.bytes() {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        notes.push(err);
+                        continue;
+                    }
+                };
+                let remote = format!("/sdcard/Download/{name}");
+                if let Err(err) = adb.push_bytes(&serial, &bytes, &remote) {
+                    notes.push(format!("{name}: {err:#}"));
+                    continue;
+                }
+                if name.to_ascii_lowercase().ends_with(".apk") {
+                    let cmd = format!("pm install -r '{remote}'");
+                    match adb.shell_output(&serial, &cmd) {
+                        Ok(text) => notes.push(format!("{name}: {}", text.trim())),
+                        Err(err) => notes.push(format!("{name}: {err:#}")),
+                    }
+                } else if french {
+                    notes.push(format!("{name} copié vers {remote}"));
+                } else {
+                    notes.push(format!("{name} copied to {remote}"));
+                }
+            }
+            Bg::Note(Ok(notes.join(" · ")))
+        });
+    }
+
+    fn drop_serial(&self) -> Option<String> {
+        if let Some(serial) = &self.active_serial {
+            if self.session.is_some() {
+                return Some(serial.clone());
+            }
+        }
+        self.selected
+            .and_then(|index| self.devices.get(index))
+            .filter(|device| device.ready())
+            .map(|device| device.serial.clone())
     }
 
     fn load_keymap(&mut self) {
@@ -755,9 +1078,30 @@ fn push_log(logs: &mut Vec<String>, line: String) {
 fn fit_window(width: u32, height: u32) -> (f32, f32) {
     let scale = (1280.0 / width as f32).min(800.0 / height as f32).min(1.0);
     (
-        (width as f32 * scale).max(320.0),
+        (width as f32 * scale).max(320.0) + 60.0,
         (height as f32 * scale).max(240.0),
     )
+}
+
+fn safe_name(path: &std::path::Path) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("drop.bin");
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out = out.trim_matches('.').to_string();
+    if out.is_empty() {
+        "drop.bin".into()
+    } else {
+        out
+    }
 }
 
 fn copy_for(lang: &str) -> Copy {
@@ -782,6 +1126,14 @@ fn copy_for(lang: &str) -> Copy {
             load: "Charger",
             free_mouse: "Souris libre  ·  ~ mode jeu",
             game_mode: "Mode jeu  ·  ~ souris libre",
+            bit_rate: "Débit",
+            max_size: "Taille max",
+            fps: "Images/s",
+            stay: "Rester éveillé",
+            top: "Toujours devant",
+            bare: "Sans cadre",
+            record: "Enregistrer",
+            drop_hint: "Déposer un fichier ou un APK l’envoie dans /sdcard/Download (adb embarqué).",
         }
     } else {
         Copy {
@@ -803,6 +1155,27 @@ fn copy_for(lang: &str) -> Copy {
             load: "Load",
             free_mouse: "Free mouse  ·  ~ game mode",
             game_mode: "Game mode  ·  ~ free mouse",
+            bit_rate: "Bitrate",
+            max_size: "Max size",
+            fps: "FPS",
+            stay: "Stay awake",
+            top: "Always on top",
+            bare: "Frameless",
+            record: "Record",
+            drop_hint: "Drop a file or an APK to send it to /sdcard/Download (embedded adb).",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_name;
+    use std::path::Path;
+
+    #[test]
+    fn dropped_name_stays_a_single_path_segment() {
+        assert_eq!(safe_name(Path::new("/tmp/App-1.apk")), "App-1.apk");
+        assert_eq!(safe_name(Path::new("a b/../x?.apk")), "x_.apk");
+        assert_eq!(safe_name(Path::new("..")), "drop.bin");
     }
 }

@@ -1,6 +1,8 @@
 //! TouchCTL window. adb and scrcpy-server 5.0.1 are embedded in touchctl-core.
 
+mod bar;
 mod host_keys;
+mod shot;
 mod ui;
 mod video_gl;
 

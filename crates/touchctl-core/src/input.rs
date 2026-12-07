@@ -590,6 +590,21 @@ impl InputEngine {
         self.android(android_keycode(key), pressed, now);
     }
 
+    /// A short Android key. The release waits [`MIN_TAP_GAP`], same rule as a tap.
+    pub fn tap_key(&mut self, keycode: u32, now: Instant) {
+        if !self.focused || keycode == 0 {
+            return;
+        }
+        self.android(keycode, true, now);
+        self.queue.push(Queued {
+            when: now + MIN_TAP_GAP,
+            action: DueAction::Key {
+                down: false,
+                keycode,
+            },
+        });
+    }
+
     fn android(&mut self, keycode: u32, down: bool, now: Instant) {
         if keycode == 0 {
             return;
@@ -1022,6 +1037,32 @@ mod tests {
             DueAction::Touch {
                 phase: TouchPhase::Up,
                 ..
+            }
+        )));
+    }
+
+    #[test]
+    fn toolbar_key_release_waits() {
+        let mut engine = InputEngine::new(None);
+        let t0 = Instant::now();
+        engine.tap_key(3, t0);
+        let now = engine.poll(t0);
+        assert!(now.iter().any(|action| matches!(
+            action,
+            DueAction::Key {
+                down: true,
+                keycode: 3
+            }
+        )));
+        assert!(now
+            .iter()
+            .all(|action| !matches!(action, DueAction::Key { down: false, .. })));
+        let later = engine.poll(t0 + MIN_TAP_GAP);
+        assert!(later.iter().any(|action| matches!(
+            action,
+            DueAction::Key {
+                down: false,
+                keycode: 3
             }
         )));
     }

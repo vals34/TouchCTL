@@ -2,13 +2,15 @@
 
 use crate::adb::{Adb, ShellSession, ShellStatus};
 use crate::device_msg::{DeviceMessage, DeviceMessageReader};
-use crate::h264::{EncodedUnit, H264Decoder, VideoFrame};
+use crate::h264::{normalize_config, normalize_frame, EncodedUnit, H264Decoder, VideoFrame};
 use crate::server::{shell_command, socket_name, ServerParams, REMOTE_JAR};
 use crate::video_demux::{VideoDemuxer, VideoMsg, CODEC_H264};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -50,6 +52,9 @@ struct Shared {
     control: Mutex<Option<std::net::TcpStream>>,
     logs: Mutex<VecDeque<String>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    record: Mutex<Option<BufWriter<File>>>,
+    /// Last codec config in Annex-B, so a recording opened mid-stream still starts on a keyframe.
+    config_annex: Mutex<Vec<u8>>,
 }
 
 struct FrameSlot {
@@ -63,6 +68,10 @@ impl FrameSlot {
 
     fn take(&self) -> Option<VideoFrame> {
         self.inner.lock().expect("frame slot").take()
+    }
+
+    fn clone_latest(&self) -> Option<VideoFrame> {
+        self.inner.lock().expect("frame slot").clone()
     }
 }
 
@@ -111,6 +120,8 @@ impl Session {
             control: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
             wake: Arc::clone(&request.wake),
+            record: Mutex::new(None),
+            config_annex: Mutex::new(Vec::new()),
         });
         let frames = Arc::new(FrameSlot {
             inner: Mutex::new(None),
@@ -159,6 +170,39 @@ impl Session {
 
     pub fn take_frame(&self) -> Option<VideoFrame> {
         self.frames.take()
+    }
+
+    /// Copy of the latest decoded frame, for a screenshot. The painter still takes ownership.
+    pub fn clone_frame(&self) -> Option<VideoFrame> {
+        self.frames.clone_latest()
+    }
+
+    /// Append Annex-B H.264 to `path`, or stop when `path` is `None`.
+    /// The file is not an MP4: nothing here muxes a container.
+    pub fn set_recording(&self, path: Option<&Path>) -> Result<()> {
+        let cfg = if path.is_some() {
+            self.shared.config_annex.lock().expect("config").clone()
+        } else {
+            Vec::new()
+        };
+        let mut slot = self.shared.record.lock().expect("record");
+        match path {
+            None => {
+                if let Some(file) = slot.as_mut() {
+                    let _ = file.flush();
+                }
+                *slot = None;
+                Ok(())
+            }
+            Some(path) => {
+                let mut file = BufWriter::new(File::create(path)?);
+                if !cfg.is_empty() {
+                    file.write_all(&cfg)?;
+                }
+                *slot = Some(file);
+                Ok(())
+            }
+        }
     }
 
     pub fn send_control(&self, bytes: &[u8]) -> Result<()> {
@@ -382,6 +426,7 @@ fn pump_video(
     let mut armed = true;
     let mut failures = 0u32;
     let mut size = (0u32, 0u32);
+    let mut nal_len = None;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -431,43 +476,93 @@ fn pump_video(
                     config,
                     key_frame,
                     data,
-                } => match decoder.push(EncodedUnit {
-                    data: &data,
-                    config,
-                    key_frame,
-                    pts_us,
-                }) {
-                    Ok(Some(frame)) => {
-                        failures = 0;
-                        if (frame.width, frame.height) != size {
-                            size = (frame.width, frame.height);
-                            emit(
-                                tx,
-                                SessionEvent::FrameSize {
-                                    width: frame.width,
-                                    height: frame.height,
-                                },
-                            );
+                } => {
+                    record_packet(shared, config, key_frame, &data, &mut nal_len);
+                    match decoder.push(EncodedUnit {
+                        data: &data,
+                        config,
+                        key_frame,
+                        pts_us,
+                    }) {
+                        Ok(Some(frame)) => {
+                            failures = 0;
+                            if (frame.width, frame.height) != size {
+                                size = (frame.width, frame.height);
+                                emit(
+                                    tx,
+                                    SessionEvent::FrameSize {
+                                        width: frame.width,
+                                        height: frame.height,
+                                    },
+                                );
+                            }
+                            frames.publish(frame);
+                            (shared.wake)();
+                            if armed {
+                                video.set_read_timeout(None).ok();
+                                armed = false;
+                            }
                         }
-                        frames.publish(frame);
-                        (shared.wake)();
-                        if armed {
-                            video.set_read_timeout(None).ok();
-                            armed = false;
+                        Ok(None) => {}
+                        Err(err) => {
+                            failures += 1;
+                            emit(tx, SessionEvent::Log(format!("decode: {err:#}")));
+                            if failures > 30 {
+                                return Err(err);
+                            }
                         }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        failures += 1;
-                        emit(tx, SessionEvent::Log(format!("decode: {err:#}")));
-                        if failures > 30 {
-                            return Err(err);
-                        }
-                    }
-                },
+                }
             }
         }
     }
+}
+
+fn record_packet(
+    shared: &Shared,
+    config: bool,
+    key_frame: bool,
+    data: &[u8],
+    nal_len: &mut Option<usize>,
+) {
+    let annex = if config {
+        let Ok((annex, nal)) = normalize_config(data) else {
+            return;
+        };
+        if let Some(nal) = nal {
+            *nal_len = Some(nal);
+        }
+        *shared.config_annex.lock().expect("config") = annex.clone();
+        annex
+    } else {
+        let Ok(annex) = normalize_frame(data, *nal_len) else {
+            return;
+        };
+        if key_frame && !annex_has_sps(&annex) {
+            let cfg = shared.config_annex.lock().expect("config").clone();
+            if cfg.is_empty() {
+                annex
+            } else {
+                let mut both = cfg;
+                both.extend_from_slice(&annex);
+                both
+            }
+        } else {
+            annex
+        }
+    };
+    if annex.is_empty() {
+        return;
+    }
+    if let Some(file) = shared.record.lock().expect("record").as_mut() {
+        let _ = file.write_all(&annex);
+    }
+}
+
+fn annex_has_sps(annex: &[u8]) -> bool {
+    annex
+        .windows(4)
+        .any(|word| word[0..3] == [0, 0, 1] && word[3] & 0x1f == 7)
 }
 
 fn spawn_control_reader(shared: &Arc<Shared>, tx: &SyncSender<SessionEvent>, read: TcpStream) {
