@@ -1,31 +1,14 @@
 //! Device list and video surface. Input is the window's own events only.
 
-use crate::bar::{Tool, TOOLS};
-use crate::host_keys::{egui_button, egui_key, produces_text};
-use crate::shot::write_png;
+use crate::mirror::{replay, Mirror, MirrorText, OpenMirror};
 use crate::video_gl::VideoRenderer;
 use eframe::egui;
-use eframe::egui_glow;
 use glow::HasContext;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
-use touchctl_core::adb::SCRCPY_SERVER;
-use touchctl_core::binding::{
-    AKEYCODE_APP_SWITCH, AKEYCODE_BACK, AKEYCODE_HOME, AKEYCODE_MENU, AKEYCODE_POWER,
-    AKEYCODE_VOLUME_DOWN, AKEYCODE_VOLUME_UP,
-};
-use touchctl_core::control::{
-    encode_collapse_panels, encode_expand_notification_panel, encode_expand_settings_panel,
-    encode_get_clipboard, encode_keycode, encode_rotate_device, encode_scroll,
-    encode_set_clipboard, encode_set_display_power, encode_text, encode_touch,
-};
-use touchctl_core::geom::{window_to_frame, Size, WindowFocus};
+use std::time::Duration;
 use touchctl_core::server::SCRCPY_SERVER_VERSION;
-use touchctl_core::{
-    Adb, Device, DeviceState, DueAction, HostKey, InputEngine, KeyMap, LaunchRequest, Session,
-    SessionEvent, Transport, VideoFrame,
-};
+use touchctl_core::{Adb, Device, DeviceState, KeyMap, Transport};
 
 pub struct RunConfig {
     pub serial: Option<String>,
@@ -34,12 +17,6 @@ pub struct RunConfig {
     pub max_fps: u32,
     pub stay_awake: bool,
     pub keymap: Option<PathBuf>,
-}
-
-enum Phase {
-    Picker,
-    Connecting,
-    Mirroring,
 }
 
 enum Bg {
@@ -85,32 +62,22 @@ pub struct TouchApp {
     wifi_ip: String,
     wifi_port: String,
     status: String,
-    logs: Vec<String>,
-    phase: Phase,
-    session: Option<Session>,
+    mirrors: Vec<Mirror>,
     renderer: Arc<Mutex<VideoRenderer>>,
     gl_label: String,
     bg: Option<mpsc::Receiver<Bg>>,
     autostart: bool,
     did_refresh: bool,
-    resized: bool,
-    engine: InputEngine,
+    keymap: Option<KeyMap>,
     keymap_path: String,
     keymap_note: String,
-    cursor: Option<egui::Pos2>,
-    grabbed: bool,
     french: bool,
     always_on_top: bool,
     frameless: bool,
     chrome: (bool, bool),
     record_path: String,
+    /// Record the next window that starts. Each window then has its own file.
     recording: bool,
-    display_on: bool,
-    clip_seq: u64,
-    shot_n: u32,
-    active_serial: Option<String>,
-    retained: Option<Arc<VideoFrame>>,
-    want_shot: bool,
 }
 
 impl TouchApp {
@@ -145,12 +112,12 @@ impl TouchApp {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
-        let mut engine = InputEngine::new(None);
+        let mut keymap = None;
         let mut keymap_note = String::new();
         if let Some(path) = &config.keymap {
             match load_keymap_file(path) {
                 Ok(map) => {
-                    engine.set_keymap(Some(map), Instant::now());
+                    keymap = Some(map);
                     keymap_note = path.display().to_string();
                 }
                 Err(err) => {
@@ -171,32 +138,21 @@ impl TouchApp {
             wifi_ip: String::new(),
             wifi_port: "5555".into(),
             status,
-            logs: Vec::new(),
-            phase: Phase::Picker,
-            session: None,
+            mirrors: Vec::new(),
             renderer,
             gl_label,
             bg: None,
             autostart: true,
             did_refresh: false,
-            resized: false,
-            engine,
+            keymap,
             keymap_path,
             keymap_note,
-            cursor: None,
-            grabbed: false,
             french,
             always_on_top: false,
             frameless: false,
             chrome: (false, false),
             record_path: "touchctl.h264".into(),
             recording: false,
-            display_on: true,
-            clip_seq: 1,
-            shot_n: 0,
-            active_serial: None,
-            retained: None,
-            want_shot: false,
         })
     }
 
@@ -230,61 +186,48 @@ impl TouchApp {
     }
 
     fn start_serial(&mut self, ctx: &egui::Context, serial: String) {
+        if self.mirrors.iter().any(|mirror| mirror.serial == serial) {
+            self.status = if self.french {
+                format!("{serial} est déjà ouvert.")
+            } else {
+                format!("{serial} is already open.")
+            };
+            return;
+        }
         let Some(adb) = self.adb.clone() else {
             self.status = self.copy.no_adb.into();
             return;
         };
-        self.active_serial = Some(serial.clone());
         let wake_ctx = ctx.clone();
-        let request = LaunchRequest {
-            serial,
+        match Mirror::open(OpenMirror {
+            serial: serial.clone(),
+            adb,
             max_size: self.config.max_size,
             bit_rate: self.config.bit_rate,
             max_fps: self.config.max_fps,
             stay_awake: self.config.stay_awake,
-            server_version: SCRCPY_SERVER_VERSION.into(),
-            server_jar: SCRCPY_SERVER.to_vec(),
+            keymap: self.keymap.clone(),
+            record: self.recording,
+            record_template: self.record_path.clone(),
             wake: Arc::new(move || wake_ctx.request_repaint()),
-        };
-        match Session::spawn(adb, request) {
-            Ok(session) => {
-                let mut note = self.copy.connecting.to_string();
-                if self.recording {
-                    match self.record_target() {
-                        Ok(path) => {
-                            if let Err(err) = session.set_recording(Some(&path)) {
-                                self.recording = false;
-                                note = format!("{err:#}");
-                            }
-                        }
-                        Err(err) => {
-                            self.recording = false;
-                            note = err;
-                        }
-                    }
+        }) {
+            Ok(mirror) => {
+                if !mirror.status.is_empty() {
+                    self.status = mirror.status.clone();
+                } else {
+                    self.status.clear();
                 }
-                self.logs.clear();
-                self.resized = false;
-                self.retained = None;
-                self.phase = Phase::Connecting;
-                self.session = Some(session);
-                self.status = note;
+                self.mirrors.push(mirror);
             }
-            Err(err) => self.status = format!("{err:#}"),
+            Err(err) => self.status = err,
         }
     }
 
-    fn stop(&mut self) {
-        if let Some(session) = &self.session {
-            let _ = session.set_recording(None);
+    fn stop_all(&mut self) {
+        for mirror in &mut self.mirrors {
+            mirror.shutdown();
         }
-        self.recording = false;
-        if let Some(mut session) = self.session.take() {
-            session.shutdown();
-        }
-        self.engine.set_focus(false, Instant::now());
-        self.grabbed = false;
-        self.phase = Phase::Picker;
+        self.mirrors.clear();
     }
 
     fn poll_bg(&mut self, ctx: &egui::Context) {
@@ -321,41 +264,16 @@ impl TouchApp {
     }
 
     fn poll_session(&mut self, ctx: &egui::Context) {
-        let Some(session) = &self.session else { return };
-        let events = session.poll();
-        let mut stop = None;
-        for event in events {
-            match event {
-                SessionEvent::Log(line) => push_log(&mut self.logs, line),
-                SessionEvent::Connected { device_name } => {
-                    self.phase = Phase::Mirroring;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                        "TouchCTL — {device_name}"
-                    )));
-                    self.status.clear();
-                }
-                SessionEvent::FrameSize { width, height } => {
-                    self.engine
-                        .set_frame(Size { width, height }, Instant::now());
-                    if !self.resized && width > 0 && height > 0 {
-                        self.resized = true;
-                        let (w, h) = fit_window(width, height);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
-                    }
-                }
-                SessionEvent::Clipboard(text) => {
-                    ctx.copy_text(text.clone());
-                    push_log(&mut self.logs, format!("clipboard ({} bytes)", text.len()));
-                }
-                SessionEvent::Failed(msg) => stop = Some(msg),
-                SessionEvent::Stopped => stop = Some(String::new()),
+        let mut failed = Vec::new();
+        for mirror in &mut self.mirrors {
+            let before = mirror.status.clone();
+            mirror.poll(ctx);
+            if mirror.closing && mirror.status != before && !mirror.status.is_empty() {
+                failed.push(mirror.status.clone());
             }
         }
-        if let Some(msg) = stop {
-            self.stop();
-            if !msg.is_empty() {
-                self.status = msg;
-            }
+        if let Some(msg) = failed.last() {
+            self.status = msg.clone();
         }
     }
 
@@ -410,46 +328,18 @@ impl eframe::App for TouchApp {
         }
         self.poll_bg(ctx);
         self.poll_session(ctx);
-        if self.session.is_some() {
+        if !self.mirrors.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // winit delivers keys only to the focused window. WindowFocus records that contract.
-        let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
-        let keyboard = WindowFocus { focused }.accepts_keyboard();
-        self.engine.set_focus(keyboard, Instant::now());
-        self.sync_cursor(ui.ctx());
-        if keyboard
-            && !self.engine.game_mode()
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
-            && self.session.is_some()
-        {
-            self.stop();
-            self.sync_cursor(ui.ctx());
-        }
-        self.take_drops(ui);
+        // Keys belong to the mirror window that has focus, not to this picker.
+        self.take_drops(ui, None);
         self.apply_chrome(ui.ctx());
-        let mirroring = matches!(self.phase, Phase::Mirroring);
-        if mirroring {
-            ui.horizontal(|ui| {
-                self.paint_bar(ui);
-                let rect = ui.available_rect_before_wrap();
-                ui.allocate_rect(rect, egui::Sense::hover());
-                self.paint_video(ui, rect);
-                self.feed_input(ui, rect);
-                self.flush_input(ui.ctx());
-                self.paint_mode(ui, rect);
-            });
-            return;
-        }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("TouchCTL");
-            ui.label(match &self.phase {
-                Phase::Connecting => self.copy.connecting,
-                _ => self.copy.hint,
-            });
+            ui.label(self.copy.hint);
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(self.bg.is_none(), egui::Button::new(self.copy.refresh))
@@ -458,10 +348,7 @@ impl eframe::App for TouchApp {
                     self.refresh();
                 }
                 if ui
-                    .add_enabled(
-                        self.bg.is_none() && self.session.is_none(),
-                        egui::Button::new(self.copy.start),
-                    )
+                    .add_enabled(self.bg.is_none(), egui::Button::new(self.copy.start))
                     .clicked()
                 {
                     let ctx = ui.ctx().clone();
@@ -476,7 +363,15 @@ impl eframe::App for TouchApp {
                     }
                     let mut launch = None;
                     for (index, device) in self.devices.iter().enumerate() {
-                        let label = device_label(device);
+                        let open = self
+                            .mirrors
+                            .iter()
+                            .any(|mirror| mirror.serial == device.serial);
+                        let label = if open {
+                            format!("{}  ·  open", device_label(device))
+                        } else {
+                            device_label(device)
+                        };
                         let response = ui.selectable_label(self.selected == Some(index), label);
                         if response.double_clicked() && device.ready() {
                             launch = Some(device.serial.clone());
@@ -557,15 +452,6 @@ impl eframe::App for TouchApp {
             if !self.status.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(180, 50, 40), &self.status);
             }
-            if !self.logs.is_empty() {
-                egui::ScrollArea::vertical()
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        for line in &self.logs {
-                            ui.label(line);
-                        }
-                    });
-            }
             ui.separator();
             ui.weak(format!(
                 "scrcpy {SCRCPY_SERVER_VERSION} · {} · max {} · {} bit/s · {} fps{}",
@@ -581,10 +467,11 @@ impl eframe::App for TouchApp {
             ));
             ui.weak(self.copy.esc);
         });
+        self.show_mirrors(ui.ctx());
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
-        self.stop();
+        self.stop_all();
         if let Some(gl) = gl {
             self.renderer.lock().expect("gl").destroy(gl);
         }
@@ -592,301 +479,6 @@ impl eframe::App for TouchApp {
 }
 
 impl TouchApp {
-    fn paint_video(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
-        let frame = self
-            .session
-            .as_ref()
-            .and_then(|session| session.take_frame())
-            .map(Arc::new);
-        if let Some(frame) = frame.as_ref() {
-            self.retained = Some(Arc::clone(frame));
-        }
-        if self.want_shot {
-            self.want_shot = false;
-            if let Some(frame) = &self.retained {
-                self.shot_n = self.shot_n.saturating_add(1);
-                let path = std::path::PathBuf::from(format!("touchctl-{}.png", self.shot_n));
-                match write_png(&path, frame) {
-                    Ok(()) => self.status = path.display().to_string(),
-                    Err(err) => self.status = err,
-                }
-            }
-        }
-        let renderer = Arc::clone(&self.renderer);
-        let callback = egui::PaintCallback {
-            rect,
-            callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
-                let viewport = info.viewport_in_pixels();
-                renderer.lock().expect("gl").paint(
-                    painter.gl(),
-                    viewport.width_px,
-                    viewport.height_px,
-                    frame.as_deref(),
-                );
-            })),
-        };
-        ui.painter().add(callback);
-    }
-
-    fn feed_input(&mut self, ui: &egui::Ui, rect: egui::Rect) {
-        let now = Instant::now();
-        let view = Size {
-            width: rect.width().round().max(0.0) as u32,
-            height: rect.height().round().max(0.0) as u32,
-        };
-        self.engine.set_show(view);
-        let frame = self.engine.frame_size();
-        let events: Vec<egui::Event> = ui.input(|input| input.events.clone());
-        for event in events {
-            match event {
-                egui::Event::Text(text) => {
-                    if self.engine.is_switch(HostKey::QuoteLeft) && (text == "`" || text == "~") {
-                        continue;
-                    }
-                    self.engine.text(&text, now);
-                }
-                egui::Event::Key {
-                    key,
-                    pressed,
-                    repeat,
-                    modifiers,
-                    ..
-                } => {
-                    if repeat {
-                        continue;
-                    }
-                    let host = egui_key(key);
-                    let switch = host.is_some_and(|key| self.engine.is_switch(key));
-                    if !self.engine.game_mode()
-                        && produces_text(key)
-                        && !modifiers.command
-                        && !modifiers.alt
-                        && !switch
-                    {
-                        continue;
-                    }
-                    if let Some(host) = host {
-                        self.engine.key(host, pressed, now);
-                    }
-                }
-                egui::Event::PointerMoved(pos) => self.cursor = Some(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    ..
-                } => {
-                    self.cursor = Some(pos);
-                    if !rect.contains(pos) {
-                        continue;
-                    }
-                    if let Some(mouse) = egui_button(button) {
-                        let at = map_pointer(pos, rect, view, frame);
-                        self.engine.mouse_button(mouse, pressed, at, now);
-                    }
-                }
-                egui::Event::MouseMoved(delta) => {
-                    self.engine.mouse_delta(delta.x, delta.y, now);
-                }
-                egui::Event::Copy => {
-                    if !self.engine.game_mode() {
-                        self.send_raw(&encode_get_clipboard(1));
-                    }
-                }
-                egui::Event::Paste(text) => {
-                    if !self.engine.game_mode() && !text.is_empty() {
-                        self.clip_seq = self.clip_seq.saturating_add(1);
-                        self.send_raw(&encode_set_clipboard(self.clip_seq, true, &text));
-                    }
-                }
-                egui::Event::MouseWheel { unit, delta, .. } => {
-                    let scale = match unit {
-                        egui::MouseWheelUnit::Line => 1.0,
-                        egui::MouseWheelUnit::Point => 1.0 / 40.0,
-                        egui::MouseWheelUnit::Page => 4.0,
-                    };
-                    let pos = self.cursor.unwrap_or(rect.center());
-                    if !rect.contains(pos) {
-                        continue;
-                    }
-                    if let Some(at) = map_pointer(pos, rect, view, frame) {
-                        self.engine
-                            .mouse_wheel(at, delta.x * scale, delta.y * scale, now);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn flush_input(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        let actions = self.engine.poll(now);
-        if let Some(session) = &self.session {
-            for action in actions {
-                let bytes = encode_action(&action);
-                if let Err(err) = session.send_control(&bytes) {
-                    push_log(&mut self.logs, format!("input: {err:#}"));
-                }
-            }
-        }
-        self.sync_cursor(ctx);
-        if let Some(when) = self.engine.next_wake() {
-            ctx.request_repaint_after(when.saturating_duration_since(now));
-        }
-    }
-
-    fn sync_cursor(&mut self, ctx: &egui::Context) {
-        let want = self.engine.cursor_grabbed() && matches!(self.phase, Phase::Mirroring);
-        if want == self.grabbed {
-            return;
-        }
-        self.grabbed = want;
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want {
-            egui::CursorGrab::Locked
-        } else {
-            egui::CursorGrab::None
-        }));
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want));
-    }
-
-    fn paint_mode(&self, ui: &egui::Ui, rect: egui::Rect) {
-        let label = if self.engine.game_mode() {
-            Some(self.copy.game_mode)
-        } else if self.engine.keymap_loaded() {
-            Some(self.copy.free_mouse)
-        } else {
-            None
-        };
-        if let Some(label) = label {
-            ui.painter().text(
-                rect.left_top() + egui::vec2(8.0, 6.0),
-                egui::Align2::LEFT_TOP,
-                label,
-                egui::FontId::proportional(13.0),
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-            );
-        }
-        if !self.status.is_empty() {
-            ui.painter().text(
-                rect.left_bottom() + egui::vec2(8.0, -8.0),
-                egui::Align2::LEFT_BOTTOM,
-                &self.status,
-                egui::FontId::proportional(13.0),
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-            );
-        }
-    }
-
-    fn paint_bar(&mut self, ui: &mut egui::Ui) {
-        let french = self.french;
-        let recording = self.recording;
-        let display_on = self.display_on;
-        let mut clicked = None;
-        ui.vertical(|ui| {
-            ui.set_min_width(56.0);
-            ui.set_max_width(56.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for button in TOOLS {
-                    let tip = if french { button.tip_fr } else { button.tip_en };
-                    let on = match button.tool {
-                        Tool::Record => recording,
-                        Tool::ScreenOn => display_on,
-                        Tool::ScreenOff => !display_on,
-                        _ => false,
-                    };
-                    let response = ui
-                        .add_sized([52.0, 28.0], egui::Button::new(button.label).selected(on))
-                        .on_hover_text(tip);
-                    if response.clicked() {
-                        clicked = Some(button.tool);
-                    }
-                }
-            });
-        });
-        if let Some(tool) = clicked {
-            self.tool(tool);
-        }
-    }
-
-    fn tool(&mut self, tool: Tool) {
-        let now = Instant::now();
-        match tool {
-            Tool::Notify => self.send_raw(&encode_expand_notification_panel()),
-            Tool::Settings => self.send_raw(&encode_expand_settings_panel()),
-            Tool::Collapse => self.send_raw(&encode_collapse_panels()),
-            Tool::Rotate => self.send_raw(&encode_rotate_device()),
-            Tool::ScreenOn => {
-                self.display_on = true;
-                self.send_raw(&encode_set_display_power(true));
-            }
-            Tool::ScreenOff => {
-                self.display_on = false;
-                self.send_raw(&encode_set_display_power(false));
-            }
-            Tool::Power => self.engine.tap_key(AKEYCODE_POWER, now),
-            Tool::VolUp => self.engine.tap_key(AKEYCODE_VOLUME_UP, now),
-            Tool::VolDown => self.engine.tap_key(AKEYCODE_VOLUME_DOWN, now),
-            Tool::Apps => self.engine.tap_key(AKEYCODE_APP_SWITCH, now),
-            Tool::Menu => self.engine.tap_key(AKEYCODE_MENU, now),
-            Tool::Home => self.engine.tap_key(AKEYCODE_HOME, now),
-            Tool::Back => self.engine.tap_key(AKEYCODE_BACK, now),
-            Tool::Shot => self.want_shot = true,
-            Tool::Record => self.toggle_record(),
-            Tool::Clip => self.send_raw(&encode_get_clipboard(1)),
-        }
-    }
-
-    fn record_target(&self) -> Result<PathBuf, String> {
-        let path = self.record_path.trim();
-        if path.is_empty() {
-            Err(if self.french {
-                "Chemin d’enregistrement vide.".into()
-            } else {
-                "Recording path is empty.".into()
-            })
-        } else {
-            Ok(PathBuf::from(path))
-        }
-    }
-
-    fn toggle_record(&mut self) {
-        let next = !self.recording;
-        let path = if next {
-            match self.record_target() {
-                Ok(path) => path,
-                Err(err) => {
-                    self.recording = false;
-                    self.status = err;
-                    return;
-                }
-            }
-        } else {
-            PathBuf::new()
-        };
-        if let Some(session) = &self.session {
-            let target = if next { Some(path.as_path()) } else { None };
-            if let Err(err) = session.set_recording(target) {
-                self.recording = false;
-                self.status = format!("{err:#}");
-                return;
-            }
-        }
-        self.recording = next;
-        if next {
-            self.status = path.display().to_string();
-        }
-    }
-
-    fn send_raw(&mut self, bytes: &[u8]) {
-        if let Some(session) = &self.session {
-            if let Err(err) = session.send_control(bytes) {
-                self.status = format!("{err:#}");
-            }
-        }
-    }
-
     fn apply_chrome(&mut self, ctx: &egui::Context) {
         let next = (self.always_on_top, self.frameless);
         if next == self.chrome {
@@ -902,12 +494,65 @@ impl TouchApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.frameless));
     }
 
-    fn take_drops(&mut self, ui: &egui::Ui) {
+    fn show_mirrors(&mut self, ctx: &egui::Context) {
+        let text = MirrorText {
+            french: self.french,
+            connecting: self.copy.connecting,
+            free_mouse: self.copy.free_mouse,
+            game_mode: self.copy.game_mode,
+            group: if self.french { "Groupe" } else { "Group" },
+        };
+        let mut drops = Vec::new();
+        let count = self.mirrors.len();
+        for index in 0..count {
+            let id = self.mirrors[index].viewport_id();
+            let builder = self.mirrors[index].builder(self.always_on_top, self.frameless);
+            let shown = ctx.show_viewport_immediate(id, builder, |ui, _class| {
+                self.mirrors[index].show(ui, &text)
+            });
+            if self.mirrors[index].grouped {
+                let fans = shown.fans;
+                for other in 0..count {
+                    if other == index || !self.mirrors[other].grouped {
+                        continue;
+                    }
+                    let to = self.mirrors[other].frame_size();
+                    for fan in &fans {
+                        for bytes in replay(fan, to) {
+                            self.mirrors[other].send_control(&bytes);
+                        }
+                    }
+                }
+            }
+            if !shown.drops.is_empty() {
+                drops.push((self.mirrors[index].serial.clone(), shown.drops));
+            }
+        }
+        let closing: Vec<usize> = self
+            .mirrors
+            .iter()
+            .enumerate()
+            .filter(|(_, mirror)| mirror.closing)
+            .map(|(index, _)| index)
+            .collect();
+        for index in closing.into_iter().rev() {
+            let mut mirror = self.mirrors.remove(index);
+            if !mirror.status.is_empty() {
+                self.status = mirror.status.clone();
+            }
+            mirror.shutdown();
+        }
+        for (serial, files) in drops {
+            self.push_dropped(&serial, files);
+        }
+    }
+
+    fn take_drops(&mut self, ui: &egui::Ui, serial: Option<String>) {
         let files = ui.input(|input| input.raw.dropped_files.clone());
         if files.is_empty() {
             return;
         }
-        let Some(serial) = self.drop_serial() else {
+        let Some(serial) = serial.or_else(|| self.drop_serial()) else {
             self.status = if self.french {
                 "Choisis un appareil prêt avant de déposer un fichier.".into()
             } else {
@@ -924,6 +569,31 @@ impl TouchApp {
             return;
         }
         let french = self.french;
+        self.push_files(adb, serial, files, french);
+    }
+
+    fn push_dropped(&mut self, serial: &str, files: Vec<egui::DroppedFileHandle>) {
+        if files.is_empty() {
+            return;
+        }
+        let Some(adb) = self.adb.clone() else {
+            self.status = self.copy.no_adb.into();
+            return;
+        };
+        if self.bg.is_some() {
+            self.status = self.copy.busy.into();
+            return;
+        }
+        self.push_files(adb, serial.to_string(), files, self.french);
+    }
+
+    fn push_files(
+        &mut self,
+        adb: Adb,
+        serial: String,
+        files: Vec<egui::DroppedFileHandle>,
+        french: bool,
+    ) {
         self.spawn_bg(move || {
             let mut notes = Vec::new();
             for file in files {
@@ -957,11 +627,6 @@ impl TouchApp {
     }
 
     fn drop_serial(&self) -> Option<String> {
-        if let Some(serial) = &self.active_serial {
-            if self.session.is_some() {
-                return Some(serial.clone());
-            }
-        }
         self.selected
             .and_then(|index| self.devices.get(index))
             .filter(|device| device.ready())
@@ -972,7 +637,10 @@ impl TouchApp {
         let path = PathBuf::from(self.keymap_path.trim());
         match load_keymap_file(&path) {
             Ok(map) => {
-                self.engine.set_keymap(Some(map), Instant::now());
+                for mirror in &mut self.mirrors {
+                    mirror.set_keymap(Some(map.clone()));
+                }
+                self.keymap = Some(map);
                 self.keymap_note = path.display().to_string();
                 self.status.clear();
             }
@@ -1005,51 +673,6 @@ fn load_keymap_file(path: &std::path::Path) -> Result<KeyMap, String> {
     KeyMap::parse(&text)
 }
 
-fn map_pointer(
-    pos: egui::Pos2,
-    rect: egui::Rect,
-    view: Size,
-    frame: Size,
-) -> Option<touchctl_core::geom::Point> {
-    window_to_frame(pos.x - rect.min.x, pos.y - rect.min.y, view, frame)
-}
-
-fn encode_action(action: &DueAction) -> Vec<u8> {
-    match action {
-        DueAction::Touch {
-            phase,
-            pointer_id,
-            at,
-            screen,
-        } => encode_touch(
-            *phase,
-            *pointer_id,
-            at.x,
-            at.y,
-            u16_dim(screen.width),
-            u16_dim(screen.height),
-            1.0,
-            0,
-            0,
-        ),
-        DueAction::Key { down, keycode } => encode_keycode(u8::from(!down), *keycode, 0, 0),
-        DueAction::Text(text) => encode_text(text),
-        DueAction::Scroll { at, h, v, screen } => encode_scroll(
-            at.x,
-            at.y,
-            u16_dim(screen.width),
-            u16_dim(screen.height),
-            *h,
-            *v,
-            0,
-        ),
-    }
-}
-
-fn u16_dim(value: u32) -> u16 {
-    value.min(u16::MAX as u32) as u16
-}
-
 fn device_label(device: &Device) -> String {
     let kind = match device.transport {
         Transport::Usb => "USB",
@@ -1065,22 +688,6 @@ fn device_label(device: &Device) -> String {
     };
     let model = device.model.as_deref().unwrap_or("");
     format!("{}  {}  {kind}{state}", device.serial, model)
-}
-
-fn push_log(logs: &mut Vec<String>, line: String) {
-    logs.push(line);
-    if logs.len() > 200 {
-        let drop_n = logs.len() - 200;
-        logs.drain(..drop_n);
-    }
-}
-
-fn fit_window(width: u32, height: u32) -> (f32, f32) {
-    let scale = (1280.0 / width as f32).min(800.0 / height as f32).min(1.0);
-    (
-        (width as f32 * scale).max(320.0) + 60.0,
-        (height as f32 * scale).max(240.0),
-    )
 }
 
 fn safe_name(path: &std::path::Path) -> String {
@@ -1119,7 +726,7 @@ fn copy_for(lang: &str) -> Copy {
             no_adb: "Le serveur adb embarqué n’a pas pu démarrer.",
             hint: "Choisis un appareil, puis Démarre. adb et scrcpy-server 5.0.1 sont dans ce binaire.",
             connecting: "Connexion…",
-            esc: "Échap ferme le miroir hors mode jeu. ~ bascule la souris libre. Le clavier n’est pris que dans cette fenêtre.",
+            esc: "Chaque appareil a sa fenêtre. Échap la ferme hors mode jeu. Grp partage la saisie. Le clavier n’est pris que par la fenêtre au focus.",
             empty: "Aucun appareil.",
             busy: "Patiente…",
             keymap: "Keymap QtScrcpy (JSON)",
@@ -1148,7 +755,7 @@ fn copy_for(lang: &str) -> Copy {
             no_adb: "The embedded adb server could not be started.",
             hint: "Pick a device, then Start. adb and scrcpy-server 5.0.1 are inside this binary.",
             connecting: "Connecting…",
-            esc: "Esc closes the mirror outside game mode. ~ toggles the free mouse. Keys are taken only while this window is focused.",
+            esc: "Each device has its own window. Esc closes it outside game mode. Grp shares input. Keys are taken only by the focused window.",
             empty: "No devices.",
             busy: "Please wait…",
             keymap: "QtScrcpy keymap (JSON)",
