@@ -1,11 +1,11 @@
 //! Command line of the official scrcpy server (5.0.1).
 //!
-//! The jar is not embedded. Callers read a file from disk and pass the bytes
-//! to [`crate::adb::Adb::push_bytes`].
+//! Callers pass [`crate::adb::SCRCPY_SERVER`] to [`crate::adb::Adb::push_bytes`].
+//! The jar is embedded; it is not read from disk.
 
 use std::path::{Path, PathBuf};
 
-/// Version passed to the server. The jar is supplied by the user; it is not embedded.
+/// Version passed to the server. The bytes are [`crate::adb::SCRCPY_SERVER`].
 pub const SCRCPY_SERVER_VERSION: &str = "5.0.1";
 
 pub const REMOTE_JAR: &str = "/data/local/tmp/scrcpy-server.jar";

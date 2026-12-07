@@ -6,38 +6,45 @@ Rust clone of [QtScrcpy](https://github.com/barry-ran/QtScrcpy) (Apache-2.0). Th
 
 ## Lancer / Run
 
-Il faut `adb` dans le `PATH` et le fichier officiel **scrcpy-server 5.0.1** (il n’est pas dans ce binaire). OpenGL 3.3, ou 3.1 en profil de compatibilité. Pas de FFmpeg, pas de Qt, pas de Vulkan.
+adb (Platform-Tools 34.0.4) et **scrcpy-server 5.0.1** sont dans le binaire. Rien à installer à côté. OpenGL 3.3, ou 3.1 en profil de compatibilité. Pas de FFmpeg, pas de Qt, pas de Vulkan.
 
-You need `adb` on `PATH` and the official **scrcpy-server 5.0.1** file (it is not inside this binary). OpenGL 3.3, or 3.1 compatibility profile. No FFmpeg, no Qt, no Vulkan.
+adb (Platform-Tools 34.0.4) and **scrcpy-server 5.0.1** are inside the binary. Nothing to install beside it. OpenGL 3.3, or 3.1 compatibility profile. No FFmpeg, no Qt, no Vulkan.
+
+Un serveur adb déjà lancé sur `127.0.0.1` et `ANDROID_ADB_SERVER_PORT` (5037 par défaut) est réutilisé, quel que soit son numéro de protocole. TouchCTL n’envoie jamais `host:kill` et n’exécute jamais le client `adb` officiel. L’adb embarqué ne démarre que si ce port est fermé, depuis un cache nommé par l’empreinte (`$XDG_CACHE_HOME/touchctl/adb/…`, `%LOCALAPPDATA%\TouchCTL\adb\…`). Le jar est poussé en mémoire vers `/data/local/tmp/scrcpy-server.jar`.
+
+A server already listening on `127.0.0.1` and `ANDROID_ADB_SERVER_PORT` (default 5037) is reused, whatever its protocol number. TouchCTL never sends `host:kill` and never runs the official `adb` client. The embedded adb starts only when that port is closed, from a cache directory named with its fingerprint (`$XDG_CACHE_HOME/touchctl/adb/…`, `%LOCALAPPDATA%\TouchCTL\adb\…`). The jar is pushed from memory to `/data/local/tmp/scrcpy-server.jar`.
+
+Le pilote USB (Google USB Driver ou WinUSB) n’est pas embarqué. Sans lui, la liste d’appareils reste vide. `touchctl --licenses` affiche l’Apache-2.0 et le NOTICE de Platform-Tools.
+
+The USB driver (Google USB Driver or WinUSB) is not embedded. Without it the device list stays empty. `touchctl --licenses` prints the Apache-2.0 text and the Platform-Tools NOTICE.
 
 ```bash
 # Debian / Ubuntu / Linux Mint — en-têtes pour compiler, pas pour exécuter un Qt ou un FFmpeg
 sudo apt install pkg-config g++ libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libgl1-mesa-dev nasm
 cargo build --release
-./target/release/touchctl --server /chemin/vers/scrcpy-server
+./target/release/touchctl
 ```
-
-Le fichier est aussi cherché dans `TOUCHCTL_SCRCPY_SERVER`, à côté de l’exécutable, dans le répertoire courant, puis `/usr/local/share/scrcpy/scrcpy-server` et `/usr/share/scrcpy/scrcpy-server`.
 
 USB : débogage activé, choisir l’appareil, **Démarrer / Start**. Wi-Fi : adresse IP, port 5555, **Activer TCP/IP** sur un appareil USB puis **Connecter**. **Échap** ferme le miroir. Le clavier n’est lu que lorsque la fenêtre a le focus.
 
 ```bash
 touchctl --max-size 1280 --bit-rate 8000000 --max-fps 60
-touchctl --serial SERIAL --stay-awake --server ./scrcpy-server
+touchctl --serial SERIAL --stay-awake
 ```
 
 Linux : session X11 (Cinnamon / XWayland). Le binaire Linux de la CI est construit sur Ubuntu 24.04 (glibc 2.39).
 
 ## Ce que cette version ne fait pas / Not in this version
 
-Keymaps, injection clavier-souris de jeu, barre d’outils, réglages visuels, enregistrement, capture, always-on-top, glisser-déposer, groupe d’appareils. Un binaire unique qui embarquerait `adb` et `scrcpy-server` n’est pas dans cette version.
+Keymaps, injection clavier-souris de jeu, barre d’outils, réglages visuels, enregistrement, capture, always-on-top, glisser-déposer, groupe d’appareils.
 
 ## Crédits / Credits
 
-- [scrcpy](https://github.com/Genymobile/scrcpy) 5.0.1, Apache-2.0 — protocole et serveur officiel, fourni par l’utilisateur.
+- [scrcpy](https://github.com/Genymobile/scrcpy) 5.0.1, Apache-2.0 — protocole et serveur officiel, embarqué.
+- Android SDK Platform-Tools 34.0.4, Apache-2.0 — adb embarqué (et les DLL Windows).
 - [QtScrcpy](https://github.com/barry-ran/QtScrcpy), Apache-2.0 — comportement visé. Le code de TouchCTL ne copie pas QtScrcpy.
 - Décodage H.264 : [OpenH264](https://github.com/cisco/openh264) de Cisco, BSD-2-Clause, compilé dans le binaire. Voir `NOTICE`.
 
 ## Licence / License
 
-Code TouchCTL : MIT (`LICENSE`). Composants tiers : `NOTICE`.
+Code TouchCTL : MIT (`LICENSE`). Composants tiers : `NOTICE` et `touchctl --licenses`.

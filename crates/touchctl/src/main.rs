@@ -1,13 +1,11 @@
-//! TouchCTL window. adb and the scrcpy server jar stay outside this binary.
+//! TouchCTL window. adb and scrcpy-server 5.0.1 are embedded in touchctl-core.
 
 mod ui;
 mod video_gl;
 
-use anyhow::{bail, Context, Result};
 use clap::Parser;
 use eframe::egui;
-use std::path::{Path, PathBuf};
-use touchctl_core::server::{candidate_server_paths, SCRCPY_SERVER_VERSION};
+use std::io::{self, Write};
 use ui::RunConfig;
 
 #[derive(Parser, Debug)]
@@ -19,9 +17,9 @@ struct Cli {
     /// adb serial to open immediately
     #[arg(long)]
     serial: Option<String>,
-    /// Path to the official scrcpy-server 5.0.1 file (not bundled)
+    /// Print Apache-2.0, the Platform-Tools NOTICE, and exit
     #[arg(long)]
-    server: Option<PathBuf>,
+    licenses: bool,
     /// Longer side of the video, in pixels. 0 keeps the device size.
     #[arg(long, default_value_t = 1280)]
     max_size: u32,
@@ -37,11 +35,21 @@ struct Cli {
 }
 
 fn main() -> eframe::Result {
+    let _ = touchctl_core::adb::embedded::embedded_anchor();
     let cli = Cli::parse();
+    if cli.licenses {
+        let mut out = io::stdout().lock();
+        if let Err(err) = out.write_all(touchctl_core::adb::licenses_text().as_bytes()) {
+            if err.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let config = RunConfig {
         serial: cli.serial,
-        server: cli.server,
         max_size: cli.max_size,
         bit_rate: cli.bit_rate,
         max_fps: cli.max_fps,
@@ -75,31 +83,4 @@ fn main() -> eframe::Result {
 
 fn box_err(err: anyhow::Error) -> Box<dyn std::error::Error + Send + Sync> {
     Box::new(std::io::Error::other(format!("{err:#}")))
-}
-
-pub fn read_server_jar(explicit: Option<&Path>) -> Result<Vec<u8>> {
-    let cwd = std::env::current_dir().context("current directory")?;
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-    let env_path = std::env::var_os("TOUCHCTL_SCRCPY_SERVER").map(PathBuf::from);
-    let paths = candidate_server_paths(explicit, env_path.as_deref(), exe_dir.as_deref(), &cwd);
-    let mut notes = Vec::new();
-    for path in &paths {
-        match std::fs::read(path) {
-            Ok(bytes) if bytes.starts_with(b"PK") && bytes.len() > 64 => return Ok(bytes),
-            Ok(_) => notes.push(format!("{} is not a jar", path.display())),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if explicit.is_some() {
-                    notes.push(format!("{} not found", path.display()));
-                }
-            }
-            Err(err) => notes.push(format!("{}: {err}", path.display())),
-        }
-    }
-    bail!(
-        "scrcpy-server {SCRCPY_SERVER_VERSION} not found. Pass --server PATH to the official file \
-         (it is not embedded in TouchCTL).\n{}",
-        notes.join("\n")
-    )
 }

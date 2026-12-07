@@ -9,6 +9,18 @@ description = "Scrcpy video and control core for TouchCTL (no window)"
 
 [dependencies]
 anyhow = "1"
+dirs = "5"
+miniz_oxide = "0.8"
+sha2 = "0.10"
 # `source` compiles Cisco OpenH264 into the binary. The default loader would
 # download Cisco's DLL at runtime; we do not want a network fetch to show video.
 openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
+
+[build-dependencies]
+miniz_oxide = "0.8"
+sha2 = "0.10"
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
