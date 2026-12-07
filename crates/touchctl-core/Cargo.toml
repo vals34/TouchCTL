@@ -11,6 +11,7 @@ description = "Scrcpy video and control core for TouchCTL (no window)"
 anyhow = "1"
 dirs = "5"
 miniz_oxide = "0.8"
+serde_json = "1"
 sha2 = "0.10"
 # `source` compiles Cisco OpenH264 into the binary. The default loader would
 # download Cisco's DLL at runtime; we do not want a network fetch to show video.

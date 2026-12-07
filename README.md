@@ -25,7 +25,13 @@ cargo build --release
 ./target/release/touchctl
 ```
 
-USB : débogage activé, choisir l’appareil, **Démarrer / Start**. Wi-Fi : adresse IP, port 5555, **Activer TCP/IP** sur un appareil USB puis **Connecter**. **Échap** ferme le miroir. Le clavier n’est lu que lorsque la fenêtre a le focus.
+USB : débogage activé, choisir l’appareil, **Démarrer / Start**. Wi-Fi : adresse IP, port 5555, **Activer TCP/IP** sur un appareil USB puis **Connecter**. **Échap** ferme le miroir hors mode jeu. Le clavier n’est lu que lorsque la fenêtre a le focus.
+
+Un keymap QtScrcpy se charge avec `--keymap fichier.json` (ou le champ de la fenêtre). **~** (`Key_QuoteLeft`, ou la `switchKey` du fichier) bascule souris libre et mode jeu. En souris libre, le clic gauche est un toucher, le clic droit Retour, la molette un défilement, le texte saisi est injecté. En mode jeu : click, click twice, click multi, steer wheel, drag, visée (`mouseMoveMap`) et touche Android.
+
+```bash
+touchctl --keymap keymap/example.json
+```
 
 ```bash
 touchctl --max-size 1280 --bit-rate 8000000 --max-fps 60
@@ -36,7 +42,7 @@ Linux : session X11 (Cinnamon / XWayland). Le binaire Linux de la CI est constru
 
 ## Ce que cette version ne fait pas / Not in this version
 
-Keymaps, injection clavier-souris de jeu, barre d’outils, réglages visuels, enregistrement, capture, always-on-top, glisser-déposer, groupe d’appareils.
+Barre d’outils, réglages visuels, enregistrement, capture, always-on-top, glisser-déposer, groupe d’appareils. Pas d’audio, pas de caméra, pas d’UHID.
 
 ## Crédits / Credits
 
