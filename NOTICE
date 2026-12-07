@@ -1,10 +1,18 @@
 TouchCTL
 Copyright (c) 2026 vals34
 
-This product includes protocol behavior from scrcpy, Copyright Genymobile,
-licensed under the Apache License, Version 2.0. The official scrcpy-server
-file is not distributed inside TouchCTL; the user supplies scrcpy-server 5.0.1.
-The Apache License text is in third_party/scrcpy/LICENSE.
+This binary includes the Android Debug Bridge client from Android SDK
+Platform-Tools 34.0.4-10411341 (adb, and on Windows AdbWinApi.dll and
+AdbWinUsbApi.dll), Copyright The Android Open Source Project, licensed
+under the Apache License, Version 2.0. Only those files are redistributed,
+not the rest of the SDK. The NOTICE shipped with Platform-Tools is embedded
+and printed by `touchctl --licenses`.
+
+This binary includes scrcpy-server 5.0.1, Copyright Genymobile, licensed
+under the Apache License, Version 2.0.
+https://github.com/Genymobile/scrcpy
+The Apache License text is in third_party/scrcpy/LICENSE and in
+LICENSES/Apache-2.0.txt.
 
 TouchCTL aims to match the behavior of QtScrcpy, Copyright barry-ran,
 Apache License, Version 2.0. TouchCTL does not copy QtScrcpy source code.

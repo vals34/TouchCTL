@@ -1,20 +1,18 @@
 //! Device list and video surface. Input is the window's own events only.
 
-use crate::read_server_jar;
 use crate::video_gl::VideoRenderer;
 use eframe::egui;
 use eframe::egui_glow;
 use glow::HasContext;
-use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+use touchctl_core::adb::SCRCPY_SERVER;
 use touchctl_core::geom::WindowFocus;
 use touchctl_core::server::SCRCPY_SERVER_VERSION;
 use touchctl_core::{Adb, Device, DeviceState, LaunchRequest, Session, SessionEvent, Transport};
 
 pub struct RunConfig {
     pub serial: Option<String>,
-    pub server: Option<PathBuf>,
     pub max_size: u32,
     pub bit_rate: u32,
     pub max_fps: u32,
@@ -151,13 +149,6 @@ impl TouchApp {
             self.status = self.copy.no_adb.into();
             return;
         };
-        let jar = match read_server_jar(self.config.server.as_deref()) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.status = format!("{err:#}");
-                return;
-            }
-        };
         let wake_ctx = ctx.clone();
         let request = LaunchRequest {
             serial,
@@ -166,7 +157,7 @@ impl TouchApp {
             max_fps: self.config.max_fps,
             stay_awake: self.config.stay_awake,
             server_version: SCRCPY_SERVER_VERSION.into(),
-            server_jar: jar,
+            server_jar: SCRCPY_SERVER.to_vec(),
             wake: Arc::new(move || wake_ctx.request_repaint()),
         };
         match Session::spawn(adb, request) {
@@ -526,8 +517,8 @@ fn copy_for(lang: &str) -> Copy {
             tcpip: "Activer TCP/IP (USB)",
             connect: "Connecter",
             disconnect: "Déconnecter",
-            no_adb: "adb est introuvable dans le PATH (platform-tools).",
-            hint: "Choisis un appareil, puis Démarre. Le fichier scrcpy-server 5.0.1 se passe avec --server.",
+            no_adb: "Le serveur adb embarqué n’a pas pu démarrer.",
+            hint: "Choisis un appareil, puis Démarre. adb et scrcpy-server 5.0.1 sont dans ce binaire.",
             connecting: "Connexion…",
             esc: "Échap ferme le miroir. Le clavier n’est pris que dans cette fenêtre.",
             empty: "Aucun appareil.",
@@ -543,8 +534,8 @@ fn copy_for(lang: &str) -> Copy {
             tcpip: "Enable TCP/IP (USB)",
             connect: "Connect",
             disconnect: "Disconnect",
-            no_adb: "adb was not found in PATH (platform-tools).",
-            hint: "Pick a device, then Start. Point --server at the official scrcpy-server 5.0.1 file.",
+            no_adb: "The embedded adb server could not be started.",
+            hint: "Pick a device, then Start. adb and scrcpy-server 5.0.1 are inside this binary.",
             connecting: "Connecting…",
             esc: "Esc closes the mirror. Keys are taken only while this window is focused.",
             empty: "No devices.",

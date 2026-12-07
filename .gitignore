@@ -1,4 +1,5 @@
 /target
+/touchctl-assets
 **/*.rs.bk
 .DS_Store
 *.exe

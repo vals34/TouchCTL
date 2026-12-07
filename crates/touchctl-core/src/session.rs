@@ -1,6 +1,6 @@
 //! Push the official server, open the video and control sockets, decode.
 
-use crate::adb::Adb;
+use crate::adb::{Adb, ShellSession, ShellStatus};
 use crate::device_msg::{DeviceMessage, DeviceMessageReader};
 use crate::h264::{EncodedUnit, H264Decoder, VideoFrame};
 use crate::server::{shell_command, socket_name, ServerParams, REMOTE_JAR};
@@ -9,7 +9,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -33,7 +32,7 @@ pub struct LaunchRequest {
     pub max_fps: u32,
     pub stay_awake: bool,
     pub server_version: String,
-    /// Official scrcpy-server bytes, read from disk by the caller. Not embedded.
+    /// Official scrcpy-server 5.0.1 bytes, the copy embedded in this crate.
     pub server_jar: Vec<u8>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -45,7 +44,7 @@ struct Shared {
     scid: u32,
     port: AtomicU16,
     reverse: AtomicBool,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<ShellSession>>,
     sockets: Mutex<Vec<TcpStream>>,
     readers: Mutex<Vec<JoinHandle<()>>>,
     control: Mutex<Option<std::net::TcpStream>>,
@@ -555,7 +554,7 @@ fn stop_attempt(shared: &Shared) {
     }
 }
 
-fn child_status(shared: &Shared) -> Result<Option<ExitStatus>> {
+fn child_status(shared: &Shared) -> Result<Option<ShellStatus>> {
     let mut child = shared.child.lock().expect("child");
     match child.as_mut() {
         Some(child) => Ok(child.try_wait()?),
