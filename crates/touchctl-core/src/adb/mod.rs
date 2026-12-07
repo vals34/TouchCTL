@@ -27,7 +27,7 @@ pub use client::{
 pub use embedded::{SCRCPY_SERVER, SCRCPY_SERVER_VERSION};
 pub use server::ServerInfo;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use client::Client;
 use std::process::Child;
 
@@ -99,6 +99,23 @@ impl Adb {
     /// Long-running shell. Dropping or killing the session closes the socket.
     pub fn shell(&self, serial: &str, command: &str) -> anyhow::Result<ShellSession> {
         self.ctx(self.client.open_shell_session(Some(serial), command))
+    }
+
+    /// Runs a shell command to completion through the embedded adb client.
+    pub fn shell_output(&self, serial: &str, command: &str) -> anyhow::Result<String> {
+        let out = self.ctx(self.client.shell(Some(serial), command))?;
+        let mut text = out.stdout_lossy();
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.trim().is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(err.trim());
+        }
+        if out.exit_code.is_some_and(|code| code != 0) {
+            bail!("shell exited with {}: {text}", out.exit_code.unwrap_or(1));
+        }
+        Ok(text)
     }
 
     pub fn forward(&self, serial: &str, local_port: u16, remote: &str) -> anyhow::Result<()> {
