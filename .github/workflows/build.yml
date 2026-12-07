@@ -15,7 +15,8 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: touchctl-windows-x86_64.exe
-          - os: ubuntu-latest
+          # Pin glibc 2.39 (Ubuntu 24.04). ubuntu-latest may be newer than Linux Mint 22.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             asset: touchctl-linux-x86_64
     runs-on: ${{ matrix.os }}
@@ -26,7 +27,7 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y pkg-config g++ libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libgl1-mesa-dev nasm
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
       - name: Rename binary
